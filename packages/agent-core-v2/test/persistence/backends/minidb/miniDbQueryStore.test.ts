@@ -305,7 +305,7 @@ describe('MiniDbQueryStore', () => {
     const issued: (IssuedQuery | undefined)[] = [];
     const originalQuery = ClusterDb.prototype.query;
     const spy = vi.spyOn(ClusterDb.prototype, 'query').mockImplementation(function (
-      this: ClusterDb<unknown>,
+      this: ClusterDb,
       q?: IssuedQuery,
     ) {
       issued.push(q);

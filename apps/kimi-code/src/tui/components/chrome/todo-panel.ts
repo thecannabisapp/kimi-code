@@ -1,14 +1,3 @@
-/**
- * TodoPanel — live-updating TODO list shown before the input area.
- *
- * Mounted as a dedicated `Container` slot between the activity pane
- * (spinners / thinking stream) and the queue / editor block. The host
- * calls {@link setTodos} whenever the LLM invokes the `TodoList`
- * tool; state survives across turns so the list stays visible until
- * explicitly cleared (`todos: []`), a new session starts, or `/clear`
- * is issued.
- */
-
 import type { Component } from '@moonshot-ai/pi-tui';
 import { truncateToWidth } from '@moonshot-ai/pi-tui';
 import chalk from 'chalk';
@@ -31,23 +20,6 @@ export interface VisibleTodos {
   readonly hiddenCounts: Record<TodoStatus, number>;
 }
 
-/**
- * Pick which todos to render when the list exceeds {@link MAX_VISIBLE}.
- *
- * The selector is order-agnostic — the TodoList tool keeps whatever
- * order the model produced and does not group items by status, so an
- * interleaved sequence like `pending, done, pending, done, ...` is
- * possible and must still yield MAX_VISIBLE rows when enough exist.
- *
- * Strategy:
- * 1. Include every `in_progress` item (capped at MAX_VISIBLE).
- * 2. Fill remaining slots with "what's next" — the earliest `pending`
- *    items in their original positions — while reserving one slot for
- *    "what just finished" — the latest `done` item — when both kinds
- *    exist. If one side has too few candidates, the other expands.
- *
- * Items are returned in their original order.
- */
 export function selectVisibleTodos(todos: readonly TodoItem[]): VisibleTodos {
   if (todos.length <= MAX_VISIBLE) {
     return {
@@ -70,7 +42,6 @@ export function selectVisibleTodos(todos: readonly TodoItem[]): VisibleTodos {
   for (const i of inProgress.slice(0, MAX_VISIBLE)) picked.add(i);
 
   if (picked.size < MAX_VISIBLE) {
-    // Most recent done first; earliest pending first.
     const doneCandidates = done.toReversed();
     const pendingCandidates = pending;
 
@@ -132,7 +103,6 @@ export class TodoPanelComponent implements Component {
     return this.todos.length === 0;
   }
 
-  /** True when the list exceeds the collapsed cap, i.e. there is something to expand. */
   hasOverflow(): boolean {
     return this.todos.length > MAX_VISIBLE;
   }
