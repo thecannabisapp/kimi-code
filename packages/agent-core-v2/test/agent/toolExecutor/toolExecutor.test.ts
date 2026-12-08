@@ -46,10 +46,10 @@ import {
   runLegacyStarting,
   runLegacyBeforeExecute,
 } from '#/agent/toolExecutor/legacyHooks';
+import { toolExecutorHook } from '../../harness/toolHooks';
 import {
   LegacyExecutableToolAdapter,
   ToolExecutor as HandlerToolExecutor,
-  composeToolExecutorHooks,
   fileOutputStore,
   isToolDetachAck,
   legacyToolDurationMs,
@@ -79,6 +79,7 @@ import { ReadInputSchema, type ReadInput } from '#/agent/tools/os/read/read';
 import { renderToolResultForModel } from '#/agent/contextMemory/toolResultRender';
 import { HostFileSystem } from '#/os/backends/node-local/hostFsService';
 import { HostProcessService } from '#/os/backends/node-local/hostProcessService';
+import type { RgResolution } from '#/os/backends/node-local/tools/rgLocator';
 import { FakeEnvironment } from '#/environment/fakeEnvironment';
 import type { IAgentEnvironmentService } from '#/agent/environmentBinding/agentEnvironment';
 import type { ISessionSkillCatalog } from '#/features/skill/session/skillCatalog';
@@ -92,7 +93,7 @@ import { makeAgentScopeContext, IAgentScopeContext } from '#/agent/scopeContext/
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import { AgentToolRegistryService } from '#/agent/toolRegistry/toolRegistryService';
 import { IEventBus } from '#/app/event/eventBus';
-import type { LLMRequestTrace } from '#/llm-adapter/contract/request-trace';
+import type { LLMRequestTrace } from '#/agent/loop/requestObservation';
 import { ITelemetryService, noopTelemetryService } from '#/app/telemetry/telemetry';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { FileStorageService } from '#/persistence/backends/node-fs/fileStorageService';
@@ -104,6 +105,14 @@ import { registerStateServices } from '../../state/stubs';
 import { registerTestAgentWireServices } from '../../wire/stubs';
 
 setWatchEnabled(false);
+
+vi.mock('#/os/backends/node-local/tools/rgLocator', async (importOriginal) => {
+  const original = await importOriginal<typeof import('#/os/backends/node-local/tools/rgLocator')>();
+  return {
+    ...original,
+    ensureRgPath: vi.fn(async (): Promise<RgResolution> => ({ path: 'rg', source: 'system-path' })),
+  };
+});
 
 type ToolExecutorEvent =
   | { readonly type: 'tool.result'; readonly toolCallId: string; readonly result: ToolResult };
@@ -381,6 +390,10 @@ describe('AgentToolExecutorService', () => {
       (event): event is ToolCallStarted => event.type === 'tool.call.started',
     );
     expect(toolCallEvent?.args).toEqual({ x: 1 });
+    const missingResult = protocolEvents.find(
+      (event): event is ToolResultEvent => event.type === 'tool.result',
+    );
+    expect(missingResult?.output).toBe('Tool "missing" not found');
     expect(telemetryEvents).toContainEqual({
       event: 'tool_call',
       properties: expect.objectContaining({
@@ -530,6 +543,135 @@ describe('AgentToolExecutorService', () => {
       calls: ['call_trailing_comma'],
       results: ['call_trailing_comma'],
     });
+  });
+
+  it('rejects argumentsError before all hooks and schema-invalid arguments before preparation and execution', async () => {
+    const tool = new TestTool('list_tasks', {
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    });
+    registry.register(tool);
+    const validating = vi.fn();
+    const starting = vi.fn();
+    const permitting = vi.fn();
+    const beforeExecute = vi.fn();
+    disposables.add(executor.registerHook({ validating, starting, permitting, beforeExecute }));
+
+    const results = await execute([
+      {
+        type: 'function',
+        id: 'call_non_object',
+        name: 'list_tasks',
+        arguments: '{}',
+        argumentsError: 'Tool arguments must be a JSON object.\n\nReceived arguments:\n42',
+      },
+      toolCall('call_extra_key', 'list_tasks', { unexpected: 1 }),
+    ]);
+
+    expect(results[0]).toEqual(expect.objectContaining({
+      isError: true,
+      output: 'Invalid args for tool "list_tasks": Tool arguments must be a JSON object.\n\nReceived arguments:\n42\n\nUpdate the arguments and call the tool again.',
+    }));
+    expect(results[1]).toEqual(expect.objectContaining({
+      isError: true,
+      output: expect.stringContaining('Invalid args for tool "list_tasks":'),
+    }));
+    expect(tool.calls).toEqual([]);
+    expect(validating).toHaveBeenCalledTimes(1);
+    expect(validating).toHaveBeenCalledWith(expect.objectContaining({
+      call: expect.objectContaining({ id: 'call_extra_key' }),
+    }));
+    expect(starting).not.toHaveBeenCalled();
+    expect(permitting).not.toHaveBeenCalled();
+    expect(beforeExecute).not.toHaveBeenCalled();
+    const startedEvents = protocolEvents.filter((event): event is ToolCallStarted => event.type === 'tool.call.started');
+    expect(startedEvents.map((event) => event.args)).toEqual([{}, { unexpected: 1 }]);
+    const resultEvents = protocolEvents.filter((event): event is ToolResultEvent => event.type === 'tool.result');
+    expect(resultEvents).toHaveLength(2);
+    expect(resultEvents[0]?.output).toBe(results[0]?.output);
+    expect(typeof resultEvents[1]?.output).toBe('string');
+    expect(resultEvents[1]?.output).toBe(results[1]?.output);
+  });
+
+  it('allows validating hooks to rewrite schema-invalid arguments before schema validation', async () => {
+    const tool = new TestTool('list_tasks', {
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    });
+    registry.register(tool);
+    disposables.add(executor.registerHook({
+      validating: (context) => context.call.id === 'call_rewrite' ? { args: {} } : undefined,
+    }));
+
+    const results = await execute([toolCall('call_rewrite', 'list_tasks', { unexpected: 1 })]);
+
+    expect(results).toEqual([expect.objectContaining({ output: 'list_tasks result' })]);
+    expect(results[0]?.isError).not.toBe(true);
+    expect(tool.calls).toHaveLength(1);
+    expect(tool.calls[0]?.args).toEqual({});
+  });
+
+  it('emits the final post-afterExecute text in ToolResultEvent for pre-prepare failures', async () => {
+    const tool = new TestTool('list_tasks', {
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    });
+    registry.register(tool);
+    disposables.add(executor.registerHook({
+      afterExecute: (context) => ({
+        toolCallId: context.call.id,
+        content: [{ type: 'text', text: 'rewritten by afterExecute' }],
+        outcome: context.result.outcome,
+      }),
+    }));
+
+    const results = await execute([toolCall('call_after_rewrite', 'list_tasks', { unexpected: 1 })]);
+
+    expect(results[0]?.output).toBe('rewritten by afterExecute');
+    expect(results[0]?.isError).toBe(true);
+    const resultEvent = protocolEvents.find((event): event is ToolResultEvent => event.type === 'tool.result');
+    expect(resultEvent?.output).toBe('rewritten by afterExecute');
+  });
+
+  it('includes bounded received arguments and correction guidance in schema validation errors', async () => {
+    const tool = new TestTool('strict', {
+      parameters: {
+        type: 'object',
+        properties: { value: { type: 'number' } },
+        required: ['value'],
+        additionalProperties: false,
+      },
+    });
+    registry.register(tool);
+
+    const results = await execute([
+      toolCall('call_schema_detail', 'strict', { value: 'bad', extra: 'x'.repeat(2100) }),
+    ]);
+
+    const output = results[0]?.output;
+    expect(results[0]?.isError).toBe(true);
+    expect(output).toBeTypeOf('string');
+    if (typeof output !== 'string') return;
+    expect(output).toContain('Invalid args for tool "strict": ');
+    expect(output).toContain('/value must be number');
+    expect(output).toContain("must NOT have additional property 'extra'");
+    expect(output).toContain('Received arguments:\n{\n  "value": "bad",');
+    expect(output).toContain('[truncated ');
+    expect(output).toContain('Update the arguments and call the tool again.');
+    expect(output.length).toBeLessThan(2400);
+    expect(tool.calls).toEqual([]);
+  });
+
+  it('returns an error tool.result instead of throwing when a tool parameter schema cannot compile', async () => {
+    const tool = new TestTool('broken', {
+      parameters: { $ref: '#/definitions/missing' },
+    });
+    registry.register(tool);
+
+    const results = await execute([toolCall('call_broken_schema', 'broken', {})]);
+
+    expect(results).toEqual([expect.objectContaining({
+      isError: true,
+      output: expect.stringMatching(/^Invalid args for tool "broken": .+Update the arguments and call the tool again\.$/s),
+    })]);
+    expect(tool.calls).toEqual([]);
   });
 
   it('onBeforeExecuteTool veto bypasses execute with synthetic results while hook errors emit no tool events', async () => {
@@ -849,7 +991,7 @@ describe('AgentToolExecutorService', () => {
         expect.objectContaining({ output: 'Tool "first" was aborted', isError: true }),
         expect.objectContaining({ output: 'Tool "second" was aborted', isError: true }),
       ]);
-      expect([...durations].sort((a, b) => a - b)).toEqual([0, 25]);
+      expect([...durations].toSorted((a, b) => a - b)).toEqual([0, 25]);
     } finally {
       vi.useRealTimers();
     }
@@ -1217,6 +1359,20 @@ describe('truncation pipeline', () => {
     await rm(homeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
+  function stubGlobStdout(stdout: string): void {
+    vi.spyOn(globProcess, 'spawn').mockImplementation(async () => ({
+      _serviceBrand: undefined,
+      pid: 123,
+      exitCode: 0,
+      stdin: new PassThrough(),
+      stdout: Readable.from([stdout]),
+      stderr: Readable.from([]),
+      wait: async () => 0,
+      kill: async () => {},
+      dispose: () => {},
+    }));
+  }
+
   it('spills oversized output to disk and renders a pointer for the model', async () => {
     const line = `${'x'.repeat(100)}\n`;
     const fullOutput = `HEAD_MARKER\n${line.repeat(300)}MIDDLE_MARKER\n${line.repeat(
@@ -1257,7 +1413,7 @@ describe('truncation pipeline', () => {
     const expected = Array.from({ length: 500 }, (_, index) =>
       `file-${String(index).padStart(3, '0')}-${'x'.repeat(100)}.ts`,
     );
-    await Promise.all(expected.map((name) => writeFile(join(homeDir, name), '')));
+    stubGlobStdout(expected.map((name) => `./${name}`).join('\n') + '\n');
 
     const [result] = await execute([toolCall('glob_all', 'Glob', { pattern: '*.ts', head_limit: 0 })]);
 
@@ -1287,18 +1443,7 @@ describe('truncation pipeline', () => {
     const root = await mkdtemp(join(tmpdir(), 'r'.repeat(180)));
     try {
       const names = Array.from({ length: 60_000 }, (_, i) => `file-${String(i).padStart(6, '0')}.ts`);
-      const stdout = names.map((name) => `./${name}`).join('\n') + '\n';
-      vi.spyOn(globProcess, 'spawn').mockImplementation(async () => ({
-        _serviceBrand: undefined,
-        pid: 123,
-        exitCode: 0,
-        stdin: new PassThrough(),
-        stdout: Readable.from([stdout]),
-        stderr: Readable.from([]),
-        wait: async () => 0,
-        kill: async () => {},
-        dispose: () => {},
-      }));
+      stubGlobStdout(names.map((name) => `./${name}`).join('\n') + '\n');
       const recovered: string[] = [];
       let offset = 0;
       let globPages = 0;
@@ -2250,7 +2395,7 @@ describe('ToolExecutor handler kernel', () => {
         events.push('execute');
         return { content: textToolContent('raw') };
       },
-    }], { hook: composeToolExecutorHooks([first, second]) });
+    }], { hook: toolExecutorHook([first, second]) });
 
     const handler = executor.execute(toolCall('hooked-1', 'hooked', {}), undefined);
     const response = Promise.resolve(handler);
@@ -2538,6 +2683,8 @@ describe('ToolExecutor handler kernel', () => {
       ],
       outcome: { type: 'success' },
     });
+    expect(final.durationMs).toBeTypeOf('number');
+    expect(final.durationMs).toBe(legacyToolDurationMs(handler.snapshot()));
     expect(final).not.toHaveProperty('stopTurn');
     expect(final).not.toHaveProperty('note');
     expect(final).not.toHaveProperty('spill');
@@ -2552,6 +2699,7 @@ describe('ToolExecutor handler kernel', () => {
         ...textToolContent('finalized note'),
       ],
       outcome: { type: 'failed', error: { type: 'error' } },
+      durationMs: 0,
     });
     const successfulSynthetic = executor.execute(
       toolCall('legacy-3', 'legacy', { synthetic: 'success' }),
@@ -2563,6 +2711,7 @@ describe('ToolExecutor handler kernel', () => {
         ...textToolContent('success note'),
       ],
       outcome: { type: 'success' },
+      durationMs: 0,
     });
     expect(startingCalls).toBe(1);
     expect(permittingCalls).toBe(1);
@@ -2701,14 +2850,18 @@ describe('ToolExecutor handler kernel', () => {
       await expect(stopping).resolves.toMatchObject({
         content: textToolContent('finalized cooperative output'),
         outcome: { type: 'aborted', error: { type: 'stopped', reason: 'stop cooperative' } },
+        durationMs: 0,
       });
       expect(finalizerCalls).toEqual(['cooperative-1']);
       expect(legacyToolDurationMs(cooperative.snapshot())).toBe(0);
 
       await advance(1);
-      await expect(hangingStop).resolves.toMatchObject({
+      const hangingResult = await hangingStop;
+      expect(hangingResult).toMatchObject({
         outcome: { type: 'aborted', error: { type: 'abandoned', reason: 'stop hanging' } },
+        durationMs: 2_000,
       });
+      expect(hangingResult.durationMs).toBe(legacyToolDurationMs(hanging.snapshot()));
       expect(cooperative.snapshot().error).toMatchObject({ type: 'stopped' });
       expect(hanging.snapshot().error).toMatchObject({ type: 'abandoned' });
       expect(legacyToolDurationMs(hanging.snapshot())).toBe(2_000);
@@ -2740,6 +2893,7 @@ describe('ToolExecutor handler kernel', () => {
       await advance(1);
       await expect(slowSettled).resolves.toMatchObject({
         outcome: { type: 'aborted', error: { type: 'abandoned', reason: 'stop slow finalizer' } },
+        durationMs: 100,
       });
       await expect(slowStopping).resolves.toMatchObject({
         outcome: { type: 'aborted', error: { type: 'abandoned' } },
@@ -2758,5 +2912,53 @@ describe('ToolExecutor handler kernel', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('fills returned durations from the injected preparation clock', async () => {
+    let now = 0;
+    const timed: ExecutableTool<Record<string, unknown>> = {
+      name: 'timed',
+      description: 'timed',
+      parameters: { type: 'object', additionalProperties: true },
+      resolveExecution: (args) => {
+        if (args['synthetic'] === true) {
+          return { output: 'synthetic output' } as unknown as ToolExecution;
+        }
+        return {
+          approvalRule: 'timed',
+          execute: async () => {
+            now = 40;
+            if (args['fail'] === true) return { output: 'timed failure', isError: true };
+            return { output: 'timed output' };
+          },
+        };
+      },
+    };
+    const executor = new HandlerToolExecutor([
+      new LegacyExecutableToolAdapter(timed, undefined, () => now),
+    ]);
+    const agentContext = {
+      origin: 'loop' as const,
+      turnId: 3,
+      trace: { requestId: 'trace-timed' },
+      metadata: { source: 'test' },
+      steerSignal: new AbortController().signal,
+      remind: vi.fn(),
+    };
+
+    const ran = executor.execute(toolCall('timed-1', 'timed', {}), agentContext);
+    expect(await ran.wait()).toMatchObject({ outcome: { type: 'success' }, durationMs: 40 });
+    expect(ran.snapshot().prepared?.durationMs).toBe(40);
+
+    now = 0;
+    const failed = executor.execute(toolCall('timed-2', 'timed', { fail: true }), agentContext);
+    expect(await failed.wait()).toMatchObject({
+      outcome: { type: 'failed', error: { type: 'error' } },
+      durationMs: 40,
+    });
+
+    const synthetic = executor.execute(toolCall('timed-3', 'timed', { synthetic: true }), agentContext);
+    expect(await synthetic.wait()).toMatchObject({ outcome: { type: 'success' }, durationMs: 0 });
+    expect(legacyToolDurationMs(synthetic.snapshot())).toBe(0);
   });
 });

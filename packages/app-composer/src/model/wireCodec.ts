@@ -1,10 +1,11 @@
+import { SESSION_LINK_PREFIX } from '@moonshot-ai/app-core/lib';
 import { decodeURIComponentOrRaw, encodeWireComponent, escapeLinkDest, escapeLinkText } from './linkCodec';
 import { splitGraphemes, truncateGraphemes } from './graphemes';
 
 export { unescapeLinkText, unescapeRenderedLinkText, unescapeLinkDest } from './linkCodec';
 
 export type AttachmentKind = 'file' | 'folder' | 'image' | 'video';
-export type MentionKind = 'file' | 'folder' | 'skill';
+export type MentionKind = 'file' | 'folder' | 'skill' | 'session';
 
 export interface MentionAttrs {
   kind: MentionKind;
@@ -15,9 +16,37 @@ export interface MentionAttrs {
 
 export const SKILL_LINK_BASE = 'kimi-code://skill/';
 
+const LEGACY_SESSION_LINK_BASE = 'kimi-code://session/';
+
+export function mayContainSessionLink(text: string): boolean {
+  return text.includes(SESSION_LINK_PREFIX) || text.includes(LEGACY_SESSION_LINK_BASE);
+}
+
+function legacySessionId(segments: readonly string[]): string | null {
+  return segments.length === 2 && segments.every((segment) => segment !== '' && !segment.includes('/')) ? segments[1]! : null;
+}
+
+function decodeLegacySessionMention(dest: string): string | null {
+  return legacySessionId(dest.slice(LEGACY_SESSION_LINK_BASE.length).split('/').map(decodeURIComponentOrRaw));
+}
+
+export function sessionIdFromMentionPath(path: string): string {
+  return legacySessionId(path.split('/')) ?? path;
+}
+
+export function decodeSessionMention(dest: string): string | null {
+  if (dest.startsWith(LEGACY_SESSION_LINK_BASE)) return decodeLegacySessionMention(dest);
+  if (!dest.startsWith(SESSION_LINK_PREFIX)) return null;
+  const tail = dest.slice(SESSION_LINK_PREFIX.length);
+  if (tail === '' || /[/?#]/.test(tail)) return null;
+  const sessionId = decodeURIComponentOrRaw(tail);
+  return sessionId === '' || sessionId.includes('/') ? null : sessionId;
+}
+
 export function classifyMentionHref(href: string): MentionKind | null {
   if (!href) return null;
   if (href.startsWith(SKILL_LINK_BASE) && href.length > SKILL_LINK_BASE.length) return 'skill';
+  if (decodeSessionMention(href) !== null) return 'session';
   if (href.startsWith('#')) return null;
   if (href.startsWith('?')) return null;
   if (href.startsWith('//')) return null;
@@ -71,6 +100,9 @@ export function serializeMention(attrs: MentionAttrs): string {
     if (attrs.path) query.push(`path=${encodeWireComponent(attrs.path)}`);
     const suffix = query.length === 0 ? '' : `?${query.join('&')}`;
     return `[${text}](${SKILL_LINK_BASE}${encodeWireComponent(attrs.name)}${suffix})`;
+  }
+  if (attrs.kind === 'session') {
+    return `[${text}](${SESSION_LINK_PREFIX}${encodeWireComponent(attrs.path)})`;
   }
   if (attrs.rawDest !== undefined) return `[${text}](${/\s/.test(attrs.rawDest) ? `<${attrs.rawDest}>` : attrs.rawDest})`;
   const path = attrs.kind === 'folder' && !attrs.path.endsWith('/') && !attrs.path.endsWith('\\') ? `${attrs.path}/` : attrs.path;

@@ -1,32 +1,26 @@
+import { getClientApi } from './api';
 import {
   isSessionOccupiedError,
   isSessionStaleError,
   sessionOccupiedHolderClient,
-  sessionOccupiedHolderDisplayName,
 } from '@moonshot-ai/app-core/api';
 import { isDesktop } from '@moonshot-ai/app-core/lib';
 import { track } from '../contracts';
 import { useConfirmDialog } from '../composables/useConfirmDialog';
+import { sessionOccupiedMessage } from '../lib/sessionConflictErrors';
 import { sessionsStore } from '../stores/sessions';
 import { warningsStore } from '../stores/warnings';
-import { getKimiWebApi, t } from './deps';
+import { t } from './deps';
 
 function openerClient(): 'web' | 'desktop' {
   return isDesktop ? 'desktop' : 'web';
-}
-
-function sessionOccupiedMessage(err: unknown): string {
-  const client = sessionOccupiedHolderDisplayName(err);
-  return client === undefined
-    ? t('warnings.sessionOccupied.message')
-    : t('warnings.sessionOccupied.messageWithClient', { client });
 }
 
 function pushSessionOccupiedWarning(err: unknown): void {
   warningsStore().pushWarning({
     severity: 'warning',
     title: t('warnings.sessionOccupied.title'),
-    message: sessionOccupiedMessage(err),
+    message: sessionOccupiedMessage(t, err),
   });
 }
 
@@ -42,7 +36,7 @@ export async function confirmSessionOccupied(err: unknown, sessionId: string): P
   });
   const ok = await dialog.confirm({
     title: t('warnings.sessionOccupied.title'),
-    message: sessionOccupiedMessage(err),
+    message: sessionOccupiedMessage(t, err),
     confirmLabel: t('warnings.sessionOccupied.retry'),
     variant: 'primary',
   });
@@ -62,7 +56,7 @@ async function confirmSessionTakeover(err: unknown, sessionId: string): Promise<
     confirmLabel: t('warnings.sessionOccupied.takeover'),
     variant: 'danger',
     initialFocus: 'cancel',
-    action: () => getKimiWebApi().takeoverSessionLock(sessionId),
+    action: () => getClientApi().takeoverSessionLock(sessionId),
   });
   track('occupied_choice', { choice: ok ? 'takeover' : 'cancel' });
   return ok && sessionsStore().activeSessionId === sessionId;

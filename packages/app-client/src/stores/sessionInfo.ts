@@ -1,40 +1,55 @@
 import { ref } from 'vue';
 import { defineStore } from 'pinia';
 
-import { isDaemonApiError, type GitStatusEntry, type ReadRequestOptions } from '@moonshot-ai/app-core/api';
-import { workspaceFolders, type WorkspaceFolder } from '@moonshot-ai/app-core/client';
-import { getKimiWebApi } from '../client/deps';
-import { sessionsStore } from './sessions';
-import { workspacesStore } from './workspaces';
+import {
+  FS_DIRECTORY_NOT_FOUND_CODE,
+  FS_GIT_UNAVAILABLE_CODE,
+  type GitStatusEntry,
+  type ReadRequestOptions,
+  type SessionContextSummary,
+} from '@moonshot-ai/app-core/api';
+import type { WorkspaceFolder } from '@moonshot-ai/app-core/client';
 import { clientPinia } from './pinia';
-
-const FS_GIT_UNAVAILABLE_CODE = 40908;
 
 export type SessionFolderGitState =
   | { status: 'loading' }
   | { status: 'ready'; value: GitStatusEntry }
   | { status: 'non-git' }
-  | { status: 'error' };
+  | { status: 'missing' }
+  | { status: 'error'; output?: string };
 
 export interface SessionFolderInfoRow extends WorkspaceFolder {
   state: SessionFolderGitState;
+  statusLoading?: boolean;
+  pullRequestLoading?: boolean;
+}
+
+export type SessionContextInfoState =
+  | { status: 'loading'; value?: SessionContextSummary }
+  | { status: 'ready'; value: SessionContextSummary }
+  | { status: 'error'; message: string; value?: SessionContextSummary };
+
+function folderSignature(folders: readonly WorkspaceFolder[]): string {
+  return JSON.stringify(folders.map((folder) => [folder.path, folder.primary]));
 }
 
 export const useSessionInfoStore = defineStore('kimi.sessionInfo', () => {
   const observedBySession = ref<Record<string, readonly WorkspaceFolder[]>>({});
   const foldersBySession = ref<Record<string, readonly WorkspaceFolder[]>>({});
   const stateBySession = ref<Record<string, Record<string, SessionFolderGitState>>>({});
-  const generationBySession = new Map<string, number>();
-  const inFlightBySession = new Map<string, Promise<void>>();
-  const queuedRefreshBySession = new Map<string, Promise<void>>();
+  const pullRequestLoadingBySession = ref<Record<string, Record<string, boolean>>>({});
+  const refreshingBySession = ref<Record<string, boolean>>({});
+  const statusLoadingBySession = ref<Record<string, boolean>>({});
+  const statusRequestBySession = new Map<string, symbol>();
+  const observedContextBySession = ref<Record<string, true>>({});
+  const contextBySession = ref<Record<string, SessionContextInfoState>>({});
 
-  function foldersForSession(sessionId: string): WorkspaceFolder[] {
-    const session = sessionsStore().sessions.find((item) => item.id === sessionId);
-    if (!session) return [];
-    const workspaceId = workspacesStore().workspaceIdForSession(session);
-    const workspace = workspacesStore().mergedWorkspaces.find((item) => item.id === workspaceId);
-    return workspaceFolders({ root: workspace?.root ?? session.cwd, additionalDirs: workspace?.additionalDirs ?? [] });
-  }
+  const generationBySession = new Map<string, number>();
+  const folderInFlightBySession = new Map<string, Promise<void>>();
+  const folderQueuedRefreshBySession = new Map<string, Promise<void>>();
+  const contextGenerationBySession = new Map<string, number>();
+  const contextInFlightBySession = new Map<string, Promise<void>>();
+  const contextQueuedRefreshBySession = new Map<string, Promise<void>>();
 
   function rows(sessionId: string): SessionFolderInfoRow[] {
     const folders = observedBySession.value[sessionId] ?? foldersBySession.value[sessionId];
@@ -42,145 +57,213 @@ export const useSessionInfoStore = defineStore('kimi.sessionInfo', () => {
     return folders.map((folder) => ({
       ...folder,
       state: stateBySession.value[sessionId]?.[folder.path] ?? { status: 'loading' },
+      statusLoading: statusLoadingBySession.value[sessionId] === true,
+      pullRequestLoading: pullRequestLoadingBySession.value[sessionId]?.[folder.path] === true,
     }));
   }
 
-  function signature(folders: readonly WorkspaceFolder[]): string {
-    return JSON.stringify(folders.map((folder) => [folder.path, folder.primary]));
+  function refreshing(sessionId: string): boolean {
+    return refreshingBySession.value[sessionId] === true;
   }
 
-  function setState(sessionId: string, path: string, state: SessionFolderGitState): void {
+  function setRefreshing(sessionId: string, value: boolean): void {
+    if (value) refreshingBySession.value[sessionId] = true;
+    else delete refreshingBySession.value[sessionId];
+  }
+
+  function beginStatusRequest(sessionId: string): symbol {
+    const request = Symbol('status');
+    statusRequestBySession.set(sessionId, request);
+    statusLoadingBySession.value[sessionId] = true;
+    return request;
+  }
+
+  function endStatusRequest(sessionId: string, request: symbol): void {
+    if (statusRequestBySession.get(sessionId) !== request) return;
+    statusRequestBySession.delete(sessionId);
+    delete statusLoadingBySession.value[sessionId];
+  }
+
+  function setPullRequestLoading(sessionId: string, paths: readonly string[], loading: boolean): void {
+    const next = { ...pullRequestLoadingBySession.value[sessionId] };
+    for (const path of paths) {
+      if (loading) next[path] = true;
+      else delete next[path];
+    }
+    pullRequestLoadingBySession.value[sessionId] = next;
+  }
+
+  function contextState(sessionId: string): SessionContextInfoState | undefined {
+    return contextBySession.value[sessionId];
+  }
+
+  function existingContextValue(sessionId: string): SessionContextSummary | undefined {
+    return contextBySession.value[sessionId]?.value;
+  }
+
+  function observedFolders(sessionId: string): readonly WorkspaceFolder[] | undefined {
+    return observedBySession.value[sessionId];
+  }
+
+  function observedFolderSessionIds(): string[] {
+    return Object.keys(observedBySession.value);
+  }
+
+  function setObservedFolders(sessionId: string, folders: readonly WorkspaceFolder[]): void {
+    const nextFolders = folders.map((folder) => ({ ...folder }));
+    const nextSignature = folderSignature(nextFolders);
+    const previousFolders = foldersBySession.value[sessionId];
+    observedBySession.value[sessionId] = nextFolders;
+    foldersBySession.value[sessionId] = nextFolders;
+    if (previousFolders === undefined || folderSignature(previousFolders) !== nextSignature) {
+      stateBySession.value[sessionId] = {};
+      pullRequestLoadingBySession.value[sessionId] = {};
+    }
+    const pendingPullRequests: string[] = [];
+    for (const folder of nextFolders) {
+      if (stateBySession.value[sessionId]?.[folder.path] === undefined) {
+        setFolderState(sessionId, folder.path, { status: 'loading' });
+        pendingPullRequests.push(folder.path);
+      }
+    }
+    setPullRequestLoading(sessionId, pendingPullRequests, true);
+  }
+
+  function folderState(sessionId: string, path: string): SessionFolderGitState | undefined {
+    return stateBySession.value[sessionId]?.[path];
+  }
+
+  function setFolderState(sessionId: string, path: string, state: SessionFolderGitState): void {
     stateBySession.value[sessionId] = { ...stateBySession.value[sessionId], [path]: state };
   }
 
-  function setLoadError(sessionId: string, path: string, code?: number): void {
-    const current = stateBySession.value[sessionId]?.[path];
-    if (code !== FS_GIT_UNAVAILABLE_CODE && current?.status === 'ready') return;
-    setState(sessionId, path, { status: code === FS_GIT_UNAVAILABLE_CODE ? 'non-git' : 'error' });
+  function setFolderLoadError(sessionId: string, path: string, error: { code?: number; output: string }): void {
+    if (error.code === FS_GIT_UNAVAILABLE_CODE) {
+      setFolderState(sessionId, path, { status: 'non-git' });
+      return;
+    }
+    if (error.code === FS_DIRECTORY_NOT_FOUND_CODE) {
+      setFolderState(sessionId, path, { status: 'missing' });
+      return;
+    }
+    if (stateBySession.value[sessionId]?.[path]?.status === 'ready') return;
+    setFolderState(sessionId, path, { status: 'error', output: error.output });
   }
 
-  function isCurrent(sessionId: string, generation: number, path: string, options?: ReadRequestOptions): boolean {
+  function nextFolderGeneration(sessionId: string): number {
+    const generation = (generationBySession.get(sessionId) ?? 0) + 1;
+    generationBySession.set(sessionId, generation);
+    return generation;
+  }
+
+  function isFolderGenerationCurrent(sessionId: string, generation: number): boolean {
+    return generationBySession.get(sessionId) === generation;
+  }
+
+  function isFolderLoadCurrent(sessionId: string, generation: number, path: string, options?: ReadRequestOptions): boolean {
     return generationBySession.get(sessionId) === generation &&
       observedBySession.value[sessionId]?.some((folder) => folder.path === path) === true &&
       options?.signal?.aborted !== true;
   }
 
-  function load(sessionId: string, generation: number, options?: ReadRequestOptions): Promise<void> {
-    const folders = observedBySession.value[sessionId] ?? [];
-    const promise = (async () => {
-      if (folders.length === 0) return;
-      const api = getKimiWebApi();
-      const roots = folders.map(folder => folder.path);
-      try {
-        const batch = await api.getGitStatusBatch(sessionId, { roots, includePullRequest: false }, options);
-        for (const folder of folders) {
-          if (!isCurrent(sessionId, generation, folder.path, options)) return;
-          const value = batch.results[folder.path];
-          if (value !== undefined) {
-            const previous = stateBySession.value[sessionId]?.[folder.path];
-            setState(sessionId, folder.path, {
-              status: 'ready',
-              value: {
-                ...value,
-                pullRequest: previous?.status === 'ready' ? previous.value.pullRequest : value.pullRequest,
-              },
-            });
-          } else {
-            setLoadError(sessionId, folder.path, batch.errors[folder.path]?.code);
-          }
-        }
-        const prRoots = roots.filter(root => batch.results[root] !== undefined);
-        if (prRoots.length === 0) return;
-        let pullRequests;
-        try {
-          pullRequests = await api.getPullRequestBatch(sessionId, { roots: prRoots }, options);
-        } catch {
-          return;
-        }
-        for (const root of prRoots) {
-          const current = stateBySession.value[sessionId]?.[root];
-          if (isCurrent(sessionId, generation, root, options) && current?.status === 'ready' && Object.hasOwn(pullRequests.results, root)) {
-            setState(sessionId, root, {
-              status: 'ready',
-              value: { ...current.value, pullRequest: pullRequests.results[root] ?? null },
-            });
-          }
-        }
-      } catch (error) {
-        if (error instanceof Error && error.name === 'AbortError') return;
-        for (const folder of folders) {
-          if (!isCurrent(sessionId, generation, folder.path, options)) return;
-          setLoadError(sessionId, folder.path, isDaemonApiError(error) ? error.code : undefined);
-        }
-      }
-    })().finally(() => {
-      if (inFlightBySession.get(sessionId) === promise) inFlightBySession.delete(sessionId);
-    });
-    inFlightBySession.set(sessionId, promise);
-    return promise;
+  function isObservingContext(sessionId: string): boolean {
+    return observedContextBySession.value[sessionId] === true;
   }
 
-  function observe(sessionId: string, folders: readonly WorkspaceFolder[]): Promise<void> {
-    if (folders.length === 0) {
-      unobserve(sessionId);
-      return Promise.resolve();
-    }
-    for (const observedId of Object.keys(observedBySession.value)) {
-      if (observedId !== sessionId) unobserve(observedId);
-    }
-    const nextSignature = signature(folders);
-    if (observedBySession.value[sessionId] !== undefined && signature(observedBySession.value[sessionId]) === nextSignature) {
-      return inFlightBySession.get(sessionId) ?? Promise.resolve();
-    }
-    observedBySession.value[sessionId] = folders.map((folder) => ({ ...folder }));
-    const previousFolders = foldersBySession.value[sessionId];
-    foldersBySession.value[sessionId] = observedBySession.value[sessionId];
-    if (previousFolders === undefined || signature(previousFolders) !== nextSignature) {
-      stateBySession.value[sessionId] = {};
-    }
-    for (const folder of folders) {
-      if (stateBySession.value[sessionId]?.[folder.path] === undefined) setState(sessionId, folder.path, { status: 'loading' });
-    }
-    const generation = (generationBySession.get(sessionId) ?? 0) + 1;
-    generationBySession.set(sessionId, generation);
-    return load(sessionId, generation);
+  function observedContextSessionIds(): string[] {
+    return Object.keys(observedContextBySession.value);
   }
 
-  function refresh(sessionId: string, options?: ReadRequestOptions): Promise<void> {
-    const observed = observedBySession.value[sessionId];
-    if (!observed) return Promise.resolve();
-    const queued = queuedRefreshBySession.get(sessionId);
-    if (queued) return queued;
-    const existing = inFlightBySession.get(sessionId);
-    if (existing) {
-      const pending = existing.finally(() => {
-        queuedRefreshBySession.delete(sessionId);
-        if (!observedBySession.value[sessionId]) return;
-        const generation = (generationBySession.get(sessionId) ?? 0) + 1;
-        generationBySession.set(sessionId, generation);
-        return load(sessionId, generation, options);
-      });
-      queuedRefreshBySession.set(sessionId, pending);
-      return pending;
+  function markContextObserved(sessionId: string): void {
+    observedContextBySession.value[sessionId] = true;
+    const previous = existingContextValue(sessionId);
+    contextBySession.value[sessionId] = previous !== undefined
+      ? { status: 'loading', value: previous }
+      : { status: 'loading' };
+  }
+
+  function markContextLoading(sessionId: string): void {
+    const previous = existingContextValue(sessionId);
+    if (previous !== undefined) {
+      contextBySession.value[sessionId] = { status: 'loading', value: previous };
     }
-    const generation = (generationBySession.get(sessionId) ?? 0) + 1;
-    generationBySession.set(sessionId, generation);
-    return load(sessionId, generation, options);
+  }
+
+  function setContextState(sessionId: string, state: SessionContextInfoState): void {
+    contextBySession.value[sessionId] = state;
+  }
+
+  function nextContextGeneration(sessionId: string): number {
+    const generation = (contextGenerationBySession.get(sessionId) ?? 0) + 1;
+    contextGenerationBySession.set(sessionId, generation);
+    return generation;
+  }
+
+  function isContextLoadCurrent(sessionId: string, generation: number, options?: ReadRequestOptions): boolean {
+    return contextGenerationBySession.get(sessionId) === generation &&
+      observedContextBySession.value[sessionId] === true &&
+      options?.signal?.aborted !== true;
   }
 
   function unobserve(sessionId: string): void {
     delete observedBySession.value[sessionId];
-    generationBySession.set(sessionId, (generationBySession.get(sessionId) ?? 0) + 1);
-    inFlightBySession.delete(sessionId);
+    nextFolderGeneration(sessionId);
+    folderInFlightBySession.delete(sessionId);
+    delete refreshingBySession.value[sessionId];
+    statusRequestBySession.delete(sessionId);
+    delete statusLoadingBySession.value[sessionId];
   }
 
-  function discard(sessionId: string): void {
+  function unobserveContext(sessionId: string): void {
+    delete observedContextBySession.value[sessionId];
+    nextContextGeneration(sessionId);
+    contextInFlightBySession.delete(sessionId);
+  }
+
+  function $resetSession(sessionId: string): void {
     unobserve(sessionId);
+    unobserveContext(sessionId);
+    folderQueuedRefreshBySession.delete(sessionId);
+    contextQueuedRefreshBySession.delete(sessionId);
     delete foldersBySession.value[sessionId];
     delete stateBySession.value[sessionId];
+    delete pullRequestLoadingBySession.value[sessionId];
+    delete contextBySession.value[sessionId];
   }
 
-  return { foldersForSession, rows, observe, refresh, unobserve, discard };
+  return {
+    folderInFlightBySession,
+    folderQueuedRefreshBySession,
+    contextInFlightBySession,
+    contextQueuedRefreshBySession,
+    rows,
+    refreshing,
+    setRefreshing,
+    beginStatusRequest,
+    endStatusRequest,
+    setPullRequestLoading,
+    contextState,
+    existingContextValue,
+    observedFolders,
+    observedFolderSessionIds,
+    setObservedFolders,
+    folderState,
+    setFolderState,
+    setFolderLoadError,
+    nextFolderGeneration,
+    isFolderGenerationCurrent,
+    isFolderLoadCurrent,
+    isObservingContext,
+    observedContextSessionIds,
+    markContextObserved,
+    markContextLoading,
+    setContextState,
+    nextContextGeneration,
+    isContextLoadCurrent,
+    unobserve,
+    unobserveContext,
+    $resetSession,
+  };
 });
 
 export function sessionInfoStore() {

@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { Icon, Tooltip } from '@moonshot-ai/app-ui';
-import { HistoryStateKey } from '@moonshot-ai/app-core/contracts';
-import HistoryWindow from './HistoryWindow.vue';
+import { HistoryStateKey, PinScrollKey } from '@moonshot-ai/app-core/contracts';
+import BlockList from './BlockList.vue';
 import { useHistoryState } from './historyState';
-import { PinScrollKey } from '@moonshot-ai/app-client/contracts';
 import { useActivityRunFolding } from '@moonshot-ai/app-client/composables';
 import ThinkingBlock from './ThinkingBlock.vue';
 import ToolCall from './ToolCall.vue';
@@ -15,11 +15,10 @@ import BrowserRetryRun from './tool-calls/browser/BrowserRetryRun.vue';
 import { BrowserToolContextKey } from './tool-calls/browserToolContext';
 import { browserToolFailed } from './tool-calls/browserToolPresentation';
 import { foldBrowserRetries, type ActivityRunItem } from './tool-calls/browserRetries';
-import { formatDuration, toolStackKey } from '@moonshot-ai/app-components';
-import type { ActivityItem } from '@moonshot-ai/app-components';
+import { formatDuration } from '@moonshot-ai/app-core/lib';
+import { toolStackKey, type ActivityItem } from '../chatTurnRendering';
 import type { OpenMediaRequest } from '@moonshot-ai/app-core/client/types';
-import { summarizeActivity, summarizeLive } from '@moonshot-ai/app-components';
-import type { SummaryClause, SummaryTone } from '@moonshot-ai/app-components';
+import { summarizeActivity, summarizeLive, type SummaryClause, type SummaryTone } from '../lib/activitySummary';
 import type { ToolCall as ToolCallData } from '@moonshot-ai/app-core/client/types';
 
 const props = withDefaults(
@@ -158,8 +157,9 @@ function toggle(): void {
 
 const browserSummary = computed(() => ({ contextOf, recovered: folded.value.recovered }));
 
-const live = computed(() => summarizeLive(props.items, currentItem.value, browserSummary.value));
-const settled = computed(() => summarizeActivity(props.items, { durationMs: settledDurationMs.value, browser: browserSummary.value }));
+const { t } = useI18n();
+const live = computed(() => summarizeLive(t, props.items, currentItem.value, browserSummary.value));
+const settled = computed(() => summarizeActivity(t, props.items, { durationMs: settledDurationMs.value, browser: browserSummary.value }));
 
 const elapsedLabel = computed(() => {
   if (runStatus.value !== 'running' || startedMs.value === null) return '';
@@ -213,7 +213,7 @@ function isThinkingStreaming(item: ActivityRunItem): boolean {
         <component
           :is="forceOpen ? 'div' : 'button'"
           ref="headEl"
-          class="ar-head"
+          class="ar-head disclosure-head"
           :class="{ 'is-static': forceOpen }"
           v-bind="forceOpen ? {} : { type: 'button', 'aria-expanded': effectiveOpen }"
           @click="toggle"
@@ -237,7 +237,7 @@ function isThinkingStreaming(item: ActivityRunItem): boolean {
     <div v-if="!historyState || bodyMounted" class="ar-body" :class="{ open: bodyOpen }" :inert="!effectiveOpen">
       <div class="ar-body-inner">
         <BrowserReceiptStrip :items="items" @open-media="emit('openMedia', $event)" />
-        <HistoryWindow :items="folded.items" :item-key="itemKey" :enabled="!!historyState" :scope="openKey" :tail="1" :gap="(_, index) => index ? 4 : 0"><template #default="{ item }">
+        <BlockList :items="folded.items" :item-key="itemKey" :enabled="!!historyState" :scope="openKey" :gap="(_, index) => index ? 4 : 0"><template #default="{ item }">
           <ThinkingBlock
             v-if="item.kind === 'thinking'"
             :text="item.thinking"
@@ -264,12 +264,13 @@ function isThinkingStreaming(item: ActivityRunItem): boolean {
             @detach="emit('detach', $event)"
           />
           <template v-if="item.kind !== 'browser-retry'"><RequestDebugRow v-for="(debug, di) in item.debug ?? []" :key="di" :debug="debug" /></template>
-        </template></HistoryWindow>
+        </template></BlockList>
       </div>
     </div>
   </div>
 </template>
 
+<style scoped src="../lib/disclosure-head.css"></style>
 <style scoped>
 .activity-run {
   display: flex;
@@ -285,24 +286,9 @@ function isThinkingStreaming(item: ActivityRunItem): boolean {
   min-width: 0;
 }
 .ar-head {
-  display: flex;
   flex: 1;
-  align-items: center;
-  gap: var(--space-2);
-  width: 100%;
-  min-width: 0;
-  min-height: 20px;
-  padding: 0;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
   color: var(--color-text-muted);
   font-family: var(--font-ui);
-  font-size: var(--text-base);
-  line-height: 20px;
-  text-align: left;
-  cursor: pointer;
-  user-select: none;
   transition: color var(--duration-base) var(--ease-out);
 }
 .ar-head:hover {
@@ -387,7 +373,7 @@ function isThinkingStreaming(item: ActivityRunItem): boolean {
   padding-right: var(--space-1-5);
 }
 .ar-body-inner > :deep(.tool-line.open + *),
-.ar-body-inner > :deep(.history-window > .history-row:has(> .tool-line.open) + .history-row > *:not(.history-navigation)) {
+.ar-body-inner > :deep(.block-list > .history-row:has(> .tool-line.open) + .history-row > *:not(.history-navigation)) {
   margin-top: 4px;
 }
 </style>

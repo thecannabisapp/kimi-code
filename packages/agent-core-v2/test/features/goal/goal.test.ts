@@ -36,7 +36,7 @@ import type { ResolvedToolExecutionHookContext } from '#/agent/toolExecutor/tool
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import type { WireRecord } from '#/wire/record';
 import { IEventBus } from '#/app/event/eventBus';
-import { APIConnectionError, APIStatusError } from '#/llm-adapter/contract/errors';
+import { APIConnectionError, APIStatusError } from '#/provider-catalog/errors';
 import type { ToolCall } from '#human/message';
 import type { TokenUsage } from '@moonshot-ai/core/llm/usage';
 import { ErrorCodes, Error2, errorInfo, toKimiErrorPayload } from '#/errors';
@@ -536,7 +536,6 @@ describe('AgentGoalService', () => {
     it('accepts a steer during a real goal continuation with the same prompt lifecycle', async () => {
       await ctx.restorePersisted();
       ctx.mockNextResponse({ type: 'text', text: 'Made progress.' });
-      ctx.mockNextResponse({ type: 'text', text: 'Steered response.' });
       const endedTurnIds: number[] = [];
       const endedTurnReasons: string[] = [];
       const continuationTurnIds: number[] = [];
@@ -2360,7 +2359,6 @@ describe('AgentGoalService mid-turn budget stop', () => {
         arguments: JSON.stringify({}),
       });
       ctx.mockNextResponse({ type: 'text', text: 'Final status: budget exhausted.' });
-      ctx.mockNextResponse({ type: 'text', text: 'This step should never run.' });
 
       await ctx.rpc.prompt({ input: [{ type: 'text', text: 'work' }] });
       const events = await ctx.untilTurnEnd();
@@ -2388,7 +2386,6 @@ describe('AgentGoalService mid-turn budget stop', () => {
       expect(toolResultIndex).toBeGreaterThanOrEqual(0);
       expect(reminderIndex).toBeGreaterThan(toolResultIndex);
       expect(JSON.stringify(history)).toContain('Final status: budget exhausted.');
-      expect(JSON.stringify(history)).not.toContain('This step should never run.');
 
       const goal = (await ctx.rpc.getGoal({})).goal;
       expect(goal?.status).toBe('blocked');
@@ -2416,7 +2413,6 @@ describe('AgentGoalService mid-turn budget stop', () => {
         arguments: JSON.stringify({}),
       });
       ctx.mockNextResponse({ type: 'text', text: 'Final status: budget exhausted.' });
-      ctx.mockNextResponse({ type: 'text', text: 'This step should never run.' });
 
       const turnEnd = ctx.untilTurnEnd();
       await goals.resumeGoal({ continueIfBlocked: true });
@@ -2438,7 +2434,6 @@ describe('AgentGoalService mid-turn budget stop', () => {
 
       const history = ctx.get(IAgentLoopService).history();
       expect(JSON.stringify(history)).toContain('Final status: budget exhausted.');
-      expect(JSON.stringify(history)).not.toContain('This step should never run.');
       expect(goals.getGoal().goal).toMatchObject({
         status: 'blocked',
         budget: { tokenBudgetReached: true },
@@ -2469,7 +2464,6 @@ describe('AgentGoalService mid-turn budget stop', () => {
         name: 'SetGoalBudget',
         arguments: JSON.stringify({ value: 5, unit: 'turns' }),
       });
-      ctx.mockNextResponse({ type: 'text', text: 'This step should never run.' });
 
       await ctx.rpc.prompt({ input: [{ type: 'text', text: 'work' }] });
       const events = await ctx.untilTurnEnd();
@@ -2488,7 +2482,6 @@ describe('AgentGoalService mid-turn budget stop', () => {
       expect(JSON.stringify(toolResults.at(-1))).toContain(
         'Goal budget exhausted; tool calls are rejected. Write your final message.',
       );
-      expect(JSON.stringify(history)).not.toContain('This step should never run.');
 
       const goal = (await ctx.rpc.getGoal({})).goal;
       expect(goal?.status).toBe('blocked');
@@ -2521,7 +2514,6 @@ describe('AgentGoalService mid-turn budget stop', () => {
         name: 'SetGoalBudget',
         arguments: JSON.stringify({ value: 5, unit: 'turns' }),
       });
-      ctx.mockNextResponse({ type: 'text', text: 'This step should never run.' });
 
       await ctx.rpc.prompt({ input: [{ type: 'text', text: 'resume the goal' }] });
       await ctx.untilTurnEnd();
@@ -2531,7 +2523,6 @@ describe('AgentGoalService mid-turn budget stop', () => {
       expect(JSON.stringify(history)).toContain(
         'Goal budget exhausted; tool calls are rejected. Write your final message.',
       );
-      expect(JSON.stringify(history)).not.toContain('This step should never run.');
       await vi.waitFor(() => expect(goals.getGoal().goal?.status).toBe('blocked'));
       expect(goals.getGoal().goal?.budget.turnBudget).toBe(1);
     } finally {
@@ -2642,7 +2633,6 @@ describe('AgentGoalService goal outcome tool result flow', () => {
         name: 'UpdateGoal',
         arguments: JSON.stringify({ status: 'complete' }),
       });
-      ctx.mockNextResponse({ type: 'text', text: 'This summary should not run.' });
 
       await ctx.rpc.prompt({ input: [{ type: 'text', text: 'work' }] });
       const events = await ctx.untilTurnEnd();
@@ -2663,7 +2653,6 @@ describe('AgentGoalService goal outcome tool result flow', () => {
       expect((await ctx.rpc.getGoal({})).goal).toBeNull();
       const history = ctx.get(IAgentLoopService).history();
       expect(JSON.stringify(history)).toContain('Write a concise final message');
-      expect(JSON.stringify(history)).not.toContain('This summary should not run.');
       expect(history.at(-1)?.role).toBe('tool');
     } finally {
       await ctx.dispose();
@@ -2838,7 +2827,7 @@ describe('AgentGoalService with background tasks', () => {
 
 describe('AgentGoalService WaitFor regression', () => {
   it('does not launch a goal continuation while WaitFor is pending', async () => {
-    const ctx = createTestAgent();
+    const ctx = createTestAgent(appService(IFlagService, stubFlag((id) => id === 'wait_for')));
     try {
       ctx.configure({ tools: ['WaitFor', 'UpdateGoal'] });
       installControlledTask(ctx);
@@ -2955,6 +2944,7 @@ describe('AgentGoalService WaitFor background scenarios', () => {
   it('dispatches a background bash task, waits for it, and completes the goal without a goal continuation', async () => {
     const sh = controllableSpawn();
     const ctx = createTestAgent(
+      appService(IFlagService, stubFlag((id) => id === 'wait_for')),
       execEnvServices({ processRunner: { spawn: sh.spawn } }),
       permissionModeServices('yolo'),
     );
@@ -3007,7 +2997,7 @@ describe('AgentGoalService WaitFor background scenarios', () => {
   });
 
   it('waits for a dispatched controlled background task and completes the goal without a goal continuation', async () => {
-    const ctx = createTestAgent();
+    const ctx = createTestAgent(appService(IFlagService, stubFlag((id) => id === 'wait_for')));
     try {
       ctx.configure();
       installControlledTask(ctx);
@@ -3057,6 +3047,7 @@ describe('AgentGoalService WaitFor background scenarios', () => {
   it('waits again after a WaitFor timeout and still completes the goal without continuations', async () => {
     const sh = controllableSpawn();
     const ctx = createTestAgent(
+      appService(IFlagService, stubFlag((id) => id === 'wait_for')),
       execEnvServices({ processRunner: { spawn: sh.spawn } }),
       permissionModeServices('yolo'),
     );
@@ -3120,6 +3111,7 @@ describe('AgentGoalService WaitFor background scenarios', () => {
   it('runs a ten-turn goal chain with WaitFor in a continuation turn', async () => {
     const sh = controllableSpawn();
     const ctx = createTestAgent(
+      appService(IFlagService, stubFlag((id) => id === 'wait_for')),
       execEnvServices({ processRunner: { spawn: sh.spawn } }),
       permissionModeServices('yolo'),
     );
@@ -3176,8 +3168,8 @@ describe('AgentGoalService WaitFor background scenarios', () => {
 });
 
 describe('AgentGoalService WaitFor flag', () => {
-  it('does not offer WaitFor when the flag is off', async () => {
-    const ctx = createTestAgent(appService(IFlagService, stubFlag(false)));
+  it('does not offer WaitFor by default when the experimental flag is unset', async () => {
+    const ctx = createTestAgent();
     try {
       ctx.configure();
       await ctx.restorePersisted();

@@ -9,8 +9,8 @@ import {
   IEnvironmentService,
   ISessionIndex,
   IEventService,
-  IWorkspaceAliases,
-  IWorkspaceService,
+  IProjectAliases,
+  IProjectService,
   closeSessionById,
   getLiveSessionById,
   resumeSessionById,
@@ -26,6 +26,7 @@ import {
 import { FakeEnvironment } from '@moonshot-ai/agent-core-v2/environment/fakeEnvironment';
 import { HostFileSystem } from '@moonshot-ai/agent-core-v2/os/backends/node-local/hostFsService';
 import { HostProcessService } from '@moonshot-ai/agent-core-v2/os/backends/node-local/hostProcessService';
+import { slashPathOf } from '@moonshot-ai/testkit/fixtures';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Session } from '../src/protocol/session';
@@ -142,7 +143,7 @@ function stubSessionIndex(summaries: SessionSummary[]): ISessionIndex {
   };
 }
 
-const workspaceStub: IWorkspaceService = {
+const workspaceStub: IProjectService = {
   _serviceBrand: undefined,
   list: async () => [
     {
@@ -168,9 +169,17 @@ const workspaceStub: IWorkspaceService = {
   create: async () => {
     throw new Error('not used in these tests');
   },
-  createOrTouch: async () => {
+  resolveImplicit: async () => {
     throw new Error('not used in these tests');
   },
+  peekImplicit: async () => {
+    throw new Error('not used in these tests');
+  },
+  reviveImplicit: async () => {
+    throw new Error('not used in these tests');
+  },
+  projectDirAt: async () => undefined,
+  acceptsWorkDir: async () => false,
   touch: async () => {
     throw new Error('not used in these tests');
   },
@@ -208,6 +217,10 @@ const gitStub: IGitService = {
     };
   },
   pullRequest: async (cwd: string) => gitState.responses.get(cwd)?.pullRequest ?? null,
+  pullRequestLookup: async (cwd: string) => {
+    const pullRequest = gitState.responses.get(cwd)?.pullRequest ?? null;
+    return { pullRequest, status: pullRequest === null ? ('none' as const) : ('found' as const) };
+  },
   diff: async () => {
     throw new Error2(ErrorCodes.FS_GIT_UNAVAILABLE, 'not used in these tests');
   },
@@ -248,7 +261,7 @@ describe('server /api/v1/sessions list', () => {
       logLevel: 'silent',
       seeds: [
         [ISessionIndex, stubSessionIndex(summaries)],
-        [IWorkspaceService, workspaceStub],
+        [IProjectService, workspaceStub],
         [IGitService, gitStub],
       ],
     });
@@ -389,7 +402,7 @@ describe('server /api/v1/sessions list', () => {
 
     const page = await getData();
     const item = page.items.find((entry) => entry.id === id) as Session | undefined;
-    expect(item?.cwd).toBe(home);
+    expect(item?.cwd).toBe(slashPathOf(home as string));
 
     await rm(join(home as string, 'config.toml'), { force: true });
     await (server as RunningServer).close();
@@ -694,6 +707,7 @@ describe('server /api/v1/sessions list', () => {
       id: 'local-shadow',
       workspaceId: WS_A,
       cwd: remoteRepo,
+      environmentCwd: remoteRepo,
       createdAt: 5_500,
       updatedAt: 5_500,
       archived: false,
@@ -894,6 +908,44 @@ describe('server /api/v1/sessions list', () => {
     expect(grouped.groups[0]?.total).toBe(2);
   });
 
+  it('filters by query over title and last prompt (case-insensitive substring) or an exact id', async () => {
+    const byTitle = await getData('?query=ALPH');
+    expect(byTitle.items.map((item) => item.id)).toEqual(['s1']);
+
+    const byPrompt = await getData('?query=beta');
+    expect(byPrompt.items.map((item) => item.id)).toEqual(['s2']);
+
+    const byId = await getData('?query=S3');
+    expect(byId.items.map((item) => item.id)).toEqual(['s3']);
+    expect(byId.total).toBe(1);
+
+    const idFragment = await getData('?query=s');
+    expect(idFragment.items).toEqual([]);
+
+    const archived = await getData('?query=old&archived=all');
+    expect(archived.items.map((item) => item.id)).toEqual(['s4']);
+
+    const blank = await getData('?query=%20%20');
+    expect(blank.items.map((item) => item.id)).toEqual(['s1', 's2', 's3']);
+
+    const grouped = await getGroupData('?view=by_workspace&query=do');
+    expect(grouped.groups.map((group) => group.workspace_id)).toEqual([WS_A]);
+    expect(grouped.groups[0]?.sessions.map((item) => item.id)).toEqual(['s1', 's2']);
+  });
+
+  it('binds query into the page_token fingerprint', async () => {
+    const page1 = await getData('?page_size=1&query=do');
+    expect(page1.items.map((item) => item.id)).toEqual(['s1']);
+    expect(page1.has_more).toBe(true);
+
+    const page2 = await getData(`?page_size=1&query=do&page_token=${page1.next_page_token}`);
+    expect(page2.items.map((item) => item.id)).toEqual(['s2']);
+    expect(page2.has_more).toBe(false);
+
+    const drifted = await getError(`?page_size=1&query=alpha&page_token=${page1.next_page_token}`);
+    expect(drifted.code).toBe(40922);
+  });
+
   it('applies sort, workspace_id, and archived to groups with flat-view semantics', async () => {
     const asc = await getGroupData('?view=by_workspace&sort=updated_at_asc');
     expect(asc.groups.map((group) => group.workspace_id)).toEqual([WS_B, WS_A]);
@@ -991,7 +1043,7 @@ describe('server /api/v1/sessions list', () => {
         archived: false,
       },
     ];
-    const aliasStub: IWorkspaceAliases = {
+    const aliasStub: IProjectAliases = {
       _serviceBrand: undefined,
       resolveAliasIds: async (id) =>
         id === WS_A || id === legacyAlias ? [WS_A, legacyAlias] : [id],
@@ -1004,9 +1056,9 @@ describe('server /api/v1/sessions list', () => {
       logLevel: 'silent',
       seeds: [
         [ISessionIndex, stubSessionIndex(aliasSummaries)],
-        [IWorkspaceService, workspaceStub],
+        [IProjectService, workspaceStub],
         [IGitService, gitStub],
-        [IWorkspaceAliases, aliasStub],
+        [IProjectAliases, aliasStub],
       ],
     });
     base = `http://127.0.0.1:${server.port}`;

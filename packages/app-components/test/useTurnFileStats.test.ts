@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { effectScope, nextTick, ref, shallowRef, type EffectScope, type Ref } from 'vue';
 import type { FetchTurnFileChanges, TurnFileChangesResult } from '@moonshot-ai/app-client/contracts';
 import type { KimiWebApi, TurnFileHistoryChange } from '@moonshot-ai/app-core/api';
+import { initClientApi, resetClientApi } from '../../app-client/src/client/api';
 import { resetKimiClientDeps, setKimiClientDeps } from '../../app-client/src/client/deps';
 import { createObservationScope } from '../../app-client/src/client/observationScope';
 import { clearTurnFileHistorySession, turnFileChangesFetcher } from '../../app-client/src/client/turnFileHistory';
@@ -35,13 +36,15 @@ async function flush(): Promise<void> {
 beforeEach(() => {
   clearTurnFileHistorySession('same');
   getTurnFileChanges.mockReset();
-  setKimiClientDeps({ api: () => ({ getTurnFileChanges }) as unknown as KimiWebApi, t: key => key });
+  initClientApi({ getTurnFileChanges } as never);
+  setKimiClientDeps({ t: key => key });
   vi.spyOn(console, 'warn').mockImplementation(() => {});
 });
 
 afterEach(() => {
   for (const scope of scopes.splice(0)) scope.stop();
   clearTurnFileHistorySession('same');
+  resetClientApi();
   resetKimiClientDeps();
   vi.restoreAllMocks();
 });
@@ -232,5 +235,19 @@ describe('turn file stats queue', () => {
     await vi.waitFor(() => expect(stats.value.get(1)).toEqual(changes('unscoped.ts')));
     expect(disabled.stats.value.size).toBe(0);
     expect(getTurnFileChanges).toHaveBeenCalledExactlyOnceWith('same', 1);
+  });
+});
+
+describe('turn file stats session cache', () => {
+  it('restores settled results synchronously when a session view mounts again', async () => {
+    getTurnFileChanges.mockResolvedValue(changes('a.ts'));
+    const first = queue(ref([3]), turnFileChangesFetcher(() => 'same'));
+    await vi.waitFor(() => expect(first.stats.value.get(3)).toEqual(changes('a.ts')));
+    first.scope.stop();
+
+    const second = queue(ref([3]), turnFileChangesFetcher(() => 'same'));
+    expect(second.stats.value.get(3)).toEqual(changes('a.ts'));
+    await flush();
+    expect(getTurnFileChanges).toHaveBeenCalledTimes(1);
   });
 });

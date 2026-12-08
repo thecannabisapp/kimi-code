@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { Icon, IconButton, Spinner } from '@moonshot-ai/app-ui';
-import { useFollowScroll } from '@moonshot-ai/app-client/composables';
+import { usePanelScroll } from '@moonshot-ai/app-client/composables';
 import { copyTextToClipboard } from '@moonshot-ai/app-core/lib';
 import type { AgentMember } from '@moonshot-ai/app-core/client/types';
 import JumpToBottomPill from './JumpToBottomPill.vue';
@@ -51,9 +51,13 @@ const showStatus = computed(
 );
 
 const identity = computed(() => props.member?.id ?? null);
-const { scroller, showJump, onScroll, jumpToBottom } = useFollowScroll(identity);
+const panelScroll = usePanelScroll({ identity: () => identity.value });
+const { scroller, showJump, onScroll } = panelScroll;
 function setScroller(el: unknown): void {
   scroller.value = el instanceof HTMLElement ? el : null;
+}
+function jumpToBottom(): void {
+  panelScroll.follow();
 }
 
 const copiedFor = ref<'cmd' | 'out' | null>(null);
@@ -90,7 +94,7 @@ function copyOutput(): void {
 </script>
 
 <template>
-  <div v-if="member" class="bp">
+  <div v-if="member" class="bp" data-panel-content>
     <div v-if="command" class="bp-cmd-wrap">
       <div class="bp-cmd">
         <span class="bp-dollar" aria-hidden="true">$</span> {{ command }}
@@ -110,7 +114,7 @@ function copyOutput(): void {
     </div>
     <div class="bp-output-wrap">
       <div :ref="setScroller" class="bp-output" @scroll.passive="onScroll">
-        <div class="bp-output-inner">
+        <div class="bp-output-inner" data-row-key="output">
           <div v-for="(line, i) in outputLines" :key="i">{{ line }}</div>
           <div v-if="outputLoading && !running" class="bp-empty bp-loading">
             <Spinner size="sm" />
@@ -210,6 +214,7 @@ function copyOutput(): void {
   display: flex;
   gap: var(--space-1);
   opacity: 0;
+  user-select: none;
   transition: opacity var(--duration-base) var(--ease-out);
 }
 .bp-cmd-wrap:hover .bp-actions,
@@ -250,6 +255,7 @@ function copyOutput(): void {
   font-size: var(--text-sm);
   line-height: var(--leading-normal);
   color: var(--color-text-muted);
+  user-select: none;
 }
 .bp-status-muted {
   color: var(--color-text-muted);

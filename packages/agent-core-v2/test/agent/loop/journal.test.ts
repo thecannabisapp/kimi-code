@@ -11,6 +11,7 @@ import { successfulExecutor } from './core/executor';
 import { usableOutputOf } from '@moonshot-ai/core/llm/policy/settle';
 import { contextFromHistoryEntry } from '#/agent/loop/history';
 import { createAssistantMessage, createUserMessage, type ToolCall, type UserMessage } from '@moonshot-ai/core/llm/message';
+import type { LoopRecordedEvent } from '#/agent/contextMemory/loopEventFold';
 import type { IWireService } from '#/wire/wire';
 import type { WireRecord } from '#/wire/record';
 import { normalizeLegacyTurnSteerRecords } from '#/wire/human';
@@ -122,14 +123,15 @@ describe('loop journal restore', () => {
     journal.append({ type: 'prompt.submitted', message: first });
     journal.append({ type: 'prompt.submitted', message: second });
     journal.append({ type: 'prompt.steered', promptIds: ['p1', 'p2'], messages: [first, second] });
-    journal.append({ type: 'turn.ended', turnId: 0, outcome: { type: 'done' } });
+    journal.append({ type: 'turn.ended', turnId: 0, outcome: { type: 'done' }, continuation: 'turn' });
     journal.append({ type: 'turn.started', turnId: 1, trigger: 'notify', promptOnly: true, message: first });
     journal.append({ type: 'message.appended', turnId: 1, step: 0, source: 'notify', message: first });
-    journal.append({ type: 'turn.ended', turnId: 1, outcome: { type: 'done' } });
+    journal.append({ type: 'turn.ended', turnId: 1, outcome: { type: 'done' }, continuation: 'turn' });
     journal.append({ type: 'turn.started', turnId: 2, trigger: 'notify', message: second });
     journal.append({ type: 'message.appended', turnId: 2, step: 0, source: 'notify', message: second });
-    journal.append({ type: 'turn.ended', turnId: 2, outcome: { type: 'done' } });
+    journal.append({ type: 'turn.ended', turnId: 2, outcome: { type: 'done' }, continuation: 'none' });
 
+    expect(records.at(-1)).toMatchObject({ type: 'turn.ended', turnId: 2, continuation: 'none' });
     expect(records.filter((record) => record.type === 'turn.steer')).toHaveLength(0);
     expect(records.filter((record) => record.type === 'turn.prompt')).toMatchObject([
       { turnId: 0, promptId: 'active' },
@@ -163,6 +165,74 @@ describe('loop journal restore', () => {
     ]);
     expect(historical[3]).toMatchObject({ event: { turnId: '1', step: 1 } });
     expect(historical.at(-1)).toMatchObject({ turnId: 2 });
+  });
+
+  it('reuses step.started stepId for the first attempt and allocates a fresh wire uuid on retry', () => {
+    const records: WireRecord[] = [];
+    const journal = new LoopJournal(memoryWire(records), 'main');
+    journal.append({ type: 'turn.started', turnId: 0, trigger: 'normal', message: prompt('p1') });
+    journal.append({ type: 'step.started', turnId: 0, step: 1, stepId: 'logical-step-1' });
+    journal.append({ type: 'llm.started', turnId: 0, step: 1, provider: 'test', model: 'm', messageCount: 1 });
+    journal.append({
+      type: 'llm.requested',
+      turnId: 0,
+      step: 1,
+      provider: 'test',
+      model: 'm',
+      systemPromptHash: 'h',
+      toolsHash: 't',
+      messageCount: 1,
+      attempt: '1',
+    });
+    journal.append({
+      type: 'llm.retry',
+      turnId: 0,
+      step: 1,
+      reason: 'backoff',
+      failedAttempt: 1,
+      nextAttempt: 2,
+      maxAttempts: 3,
+      delayMs: 1,
+      error: {
+        kind: 'rate_limit',
+        message: 'slow down',
+        statusCode: 429,
+        requestId: null,
+        retryAfterMs: 1,
+        headers: null,
+        retryable: true,
+      },
+    });
+    journal.append({
+      type: 'llm.requested',
+      turnId: 0,
+      step: 1,
+      provider: 'test',
+      model: 'm',
+      systemPromptHash: 'h',
+      toolsHash: 't',
+      messageCount: 1,
+      attempt: '2',
+    });
+    journal.append({ type: 'message.appended', turnId: 0, step: 1, source: 'llm', message: assistant('recovered') });
+    journal.append({ type: 'step.ended', turnId: 0, step: 1, outcome: { type: 'done' } });
+
+    const loopEvents = records
+      .filter((record) => record.type === 'context.append_loop_event')
+      .map((record) => record['event'] as LoopRecordedEvent);
+    const begins = loopEvents.filter((event) => event.type === 'step.begin');
+    const ends = loopEvents.filter((event) => event.type === 'step.end');
+    const parts = loopEvents.filter((event) => event.type === 'content.part');
+
+    expect(begins).toHaveLength(2);
+    expect(begins[0]).toMatchObject({ uuid: 'logical-step-1', turnId: '0', step: 1 });
+    expect(begins[1]?.uuid).toEqual(expect.any(String));
+    expect(begins[1]?.uuid).not.toBe('logical-step-1');
+    expect(ends).toMatchObject([
+      { uuid: 'logical-step-1', finishReason: 'error' },
+      { uuid: begins[1]!.uuid, finishReason: 'end_turn' },
+    ]);
+    expect(parts).toMatchObject([{ stepUuid: begins[1]!.uuid }]);
   });
 
   it('round-trips public message media and rich metadata through persistent Wire encoding', () => {
@@ -204,19 +274,28 @@ describe('loop journal restore', () => {
         ],
         attributes: { source: 'input', promptId: 'media' },
       };
-      const answer = assistant('answer', [
-        {
-          type: 'function',
-          id: 'local_call',
-          rawId: 'call_native',
-          name: 'get_weather',
-          arguments: '{}',
-          extras: { thought_signature_b64: 'sig-tool' },
-        },
-      ]);
+      const passthroughKey = 'https://relay.example.com/v1#gemini-3-pro';
+      const answer = {
+        ...assistant('answer', [
+          {
+            type: 'function',
+            id: 'local_call',
+            rawId: 'call_native',
+            name: 'get_weather',
+            arguments: '{}',
+            extras: { thought_signature_b64: 'sig-tool' },
+            passthrough: { [passthroughKey]: { extra_content: { google: { thought_signature: 'sig-tool' } } } },
+          },
+        ]),
+        content: [{
+          type: 'text' as const,
+          text: '',
+          passthrough: { [passthroughKey]: { extra_content: { google: { thought_signature: 'sig-part' } } } },
+        }],
+      };
       journal.append({ type: 'turn.started', turnId: 0, trigger: 'normal' });
       journal.append({ type: 'message.appended', turnId: 0, step: 0, source: 'normal', message: entry });
-      journal.append({ type: 'step.started', turnId: 0, step: 1 });
+      journal.append({ type: 'step.started', turnId: 0, step: 1, stepId: 'step-1' });
       journal.append({ type: 'message.appended', turnId: 0, step: 1, source: 'llm', message: answer });
       journal.append({
         type: 'tool.started',
@@ -250,6 +329,7 @@ describe('loop journal restore', () => {
           toolCallId: 'local_call',
           rawId: 'call_native',
           extras: { thought_signature_b64: 'sig-tool' },
+          passthrough: { [passthroughKey]: { extra_content: { google: { thought_signature: 'sig-tool' } } } },
         }),
       });
       expect(persisted.some((record) => record.type === 'context.append_message')).toBe(true);
@@ -399,5 +479,59 @@ describe('loop journal restore', () => {
     ]);
     expect(Object.isFrozen(restored.input.messages![0]!.content)).toBe(true);
     expect(Object.isFrozen(restored.input.messages![3]!.content)).toBe(true);
+  });
+
+  it('restores settled baseline tools verbatim and deduplicates settled writes', () => {
+    const baselineTools = [
+      {
+        name: 'Read',
+        description: 'Persisted Read schema',
+        parameters: { type: 'object', properties: { path: { type: 'string' } } },
+      },
+      {
+        name: 'mcp__srv__echo',
+        description: 'Persisted deferred echo schema',
+        parameters: { type: 'object', properties: {} },
+        deferred: true as const,
+      },
+    ];
+    const restored = restoreLoopJournal([
+      { type: 'profile.bind', agentId: 'main', systemPrompt: 'sp', disallowedTools: [] },
+      { type: 'tools.settled', agentId: 'main', tools: baselineTools },
+      { type: 'context.append_message', message: contextFromHistoryEntry(prompt('hello')) },
+    ]);
+    expect(restored.input.profile?.tools).toEqual(baselineTools);
+
+    const legacy = restoreLoopJournal([
+      {
+        type: 'tool_select.initialized',
+        agentId: 'main',
+        tools: [
+          { name: 'Read', description: 'Legacy Read', parameters: { type: 'object' }, source: 'builtin', origin: 'initial' },
+          {
+            name: 'mcp__srv__echo',
+            description: 'Legacy echo',
+            parameters: { type: 'object' },
+            source: 'mcp',
+            disclosure: 'deferred',
+            origin: 'initial',
+          },
+        ],
+      },
+    ]);
+    expect(legacy.input.profile?.tools).toBeUndefined();
+    expect(restoreLoopJournal([]).input.profile?.tools).toBeUndefined();
+
+    const records: WireRecord[] = [];
+    const journal = new LoopJournal(memoryWire(records), 'main');
+    journal.settleTools(baselineTools);
+    journal.append({ type: 'tools.settled', tools: [...baselineTools] });
+    journal.append({ type: 'tools.settled', tools: [...baselineTools] });
+    expect(records.filter((record) => record.type === 'tools.settled')).toHaveLength(1);
+    expect(journal.snapshot().input.profile?.tools).toEqual(baselineTools);
+
+    journal.settleTools([baselineTools[0]!]);
+    expect(records.filter((record) => record.type === 'tools.settled')).toHaveLength(2);
+    expect(journal.snapshot().input.profile?.tools).toEqual([baselineTools[0]!]);
   });
 });

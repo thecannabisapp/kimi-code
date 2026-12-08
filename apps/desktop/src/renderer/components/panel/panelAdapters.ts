@@ -46,6 +46,7 @@ export interface PanelAdapterClient {
   sideChatRunningOf: (agentId: string) => boolean;
   sideChatTurnErrorOf: (agentId: string) => SideChatTurnError | null;
   sendSideChatPromptOn: (parent: string, agentId: string, text: string | { text: string; attachments?: PromptAttachment[]; snapshot?: ComposerDocumentSnapshot }, opts?: { attachments?: PromptAttachment[] }) => Promise<boolean>;
+  cancelSideChatOn?: (parent: string, agentId: string) => Promise<boolean>;
 }
 
 export interface PanelAdapterCtx {
@@ -81,11 +82,8 @@ export function panelTabProps(tab: PanelTab, ctx: PanelAdapterCtx): Record<strin
       const payload = tab.payload as FileTabPayload;
       const sessionId = client.activeSessionId.value;
       const workspaceId = client.activeWorkspaceId.value;
-      const workspace = workspaceId === null
-        ? undefined
-        : workspacesStore().mergedWorkspaces.find((item) => item.id === workspaceId);
-      const roots = workspace === undefined ? [] : [workspace.root, ...workspace.additionalDirs];
-      const root = filesStore().resolveFileTreeRoot(workspaceId, roots, client.status.value.cwd);
+      const { root: panelRoot, roots } = workspacesStore().activePanelRoots;
+      const root = filesStore().resolveFileTreeRoot(workspaceId, roots, panelRoot);
       return {
         preview: {
           file: filePreview.previewFile.value,
@@ -111,10 +109,10 @@ export function panelTabProps(tab: PanelTab, ctx: PanelAdapterCtx): Record<strin
           sessionId,
           roots,
           root,
-          cwd: client.status.value.cwd,
+          cwd: panelRoot,
           selectedPath: filePreview.previewNormalizedPath.value,
           onSelectRoot: (nextRoot: string) =>
-            filesStore().selectFileTreeRoot(workspaceId, roots, nextRoot, client.status.value.cwd),
+            filesStore().selectFileTreeRoot(workspaceId, roots, nextRoot, panelRoot),
           onSelectFile: (path: string) => {
             const existing = panel.panelTabs.value.find(
               (candidate) =>
@@ -137,11 +135,7 @@ export function panelTabProps(tab: PanelTab, ctx: PanelAdapterCtx): Record<strin
     case 'diff': {
       const root = (tab.payload as DiffTabPayload | undefined)?.root;
       const sessionId = client.activeSessionId.value;
-      const workspaceId = client.activeWorkspaceId.value;
-      const workspace = workspaceId === null
-        ? undefined
-        : workspacesStore().mergedWorkspaces.find((item) => item.id === workspaceId);
-      const roots = workspace === undefined ? [client.status.value.cwd] : [workspace.root, ...workspace.additionalDirs];
+      const { root: panelRoot, roots } = workspacesStore().activePanelRoots;
       const status = root === undefined || sessionId === null ? undefined : filesStore().gitStatusForRoot(sessionId, root);
       const changes = root === undefined
         ? client.changes.value
@@ -161,7 +155,7 @@ export function panelTabProps(tab: PanelTab, ctx: PanelAdapterCtx): Record<strin
         fileDiffLoading: client.fileDiffLoading.value,
         stale: ctx.diffStale.value,
         refreshing: client.fileDiffRefreshing.value,
-        cwd: root ?? client.status.value.cwd,
+        cwd: root ?? panelRoot,
         onSelectRoot: (nextRoot: string) => panel.openDiffDetail(nextRoot),
         onOpen: (path: string) => void panel.selectDiffFile(path, root),
         onOpenFile: (path: string) => panel.openFilePreview({ path: root === undefined ? path : resolveLocalPath(root, path) }),
@@ -189,7 +183,12 @@ export function panelTabProps(tab: PanelTab, ctx: PanelAdapterCtx): Record<strin
     case 'compaction': {
       const payload = tab.payload as CompactionTabPayload;
       const text = panel.compactionPanelTextOf(payload.turnId);
-      return { text };
+      return {
+        turnId: payload.turnId,
+        text,
+        cwd: client.status.value.cwd,
+        openFile: ctx.openFile,
+      };
     }
     case 'agent': {
       const payload = tab.payload as AgentTabPayload;
@@ -225,11 +224,14 @@ export function panelTabProps(tab: PanelTab, ctx: PanelAdapterCtx): Record<strin
           if (!useWorkspaceTrust().gateSubmitForTrust()) return Promise.resolve(false);
           return client.sendSideChatPromptOn(payload.parentId, payload.agentId, { text, attachments, snapshot });
         },
+        onInterrupt: () => client.cancelSideChatOn?.(payload.parentId, payload.agentId),
         onOpenMedia: ctx.onOpenMedia,
       };
     }
     case 'inspector':
       return {};
+    case 'context':
+      return { sessionId: client.activeSessionId.value ?? '' };
     default:
       return null;
   }

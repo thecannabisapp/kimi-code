@@ -1,10 +1,12 @@
-import { nextTick, onScopeDispose, ref, watch, type Ref } from 'vue';
+import { nextTick, onScopeDispose, ref, watch, type Ref, type WatchSource } from 'vue';
+import { useContextSwitchFrame } from './useContextSwitchFrame';
 
 export function usePanelSlide(options: {
   visible: Ref<boolean>;
   enabled: Ref<boolean>;
   element: Ref<HTMLElement | null>;
   onGeometryChange?: () => void;
+  context?: WatchSource<unknown>;
 }) {
   const contentVisible = ref(options.visible.value);
   const sliding = ref(false);
@@ -12,6 +14,7 @@ export function usePanelSlide(options: {
   let frame: number | undefined;
   let disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const switching = options.context === undefined ? undefined : useContextSwitchFrame(options.context);
 
   function stopFrame(): void {
     if (frame !== undefined) cancelAnimationFrame(frame);
@@ -38,7 +41,7 @@ export function usePanelSlide(options: {
   }
 
   watch([options.visible, options.enabled], async ([visible, enabled], [wasVisible, wasEnabled]) => {
-    if (!enabled || !wasEnabled || visible === wasVisible || options.element.value === null) {
+    if (switching?.value || !enabled || !wasEnabled || visible === wasVisible || options.element.value === null) {
       finish();
       return;
     }
@@ -62,6 +65,11 @@ export function usePanelSlide(options: {
     if (event.target === options.element.value && event.propertyName === 'width') finish();
   }
 
-  onScopeDispose(() => { disposed = true; revision += 1; stopFrame(); clearTimeout(timer); });
+  onScopeDispose(() => {
+    disposed = true;
+    revision += 1;
+    stopFrame();
+    clearTimeout(timer);
+  });
   return { contentVisible, sliding, onTransitionEnd };
 }

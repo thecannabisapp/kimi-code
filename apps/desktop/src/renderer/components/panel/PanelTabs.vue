@@ -7,6 +7,7 @@ import type { useFilePreview, usePanelTabs } from '@moonshot-ai/app-client/compo
 import type { FilePreviewRequest } from '@moonshot-ai/app-core/client';
 import { hasDesktopBridge } from '@moonshot-ai/app-core/lib';
 import { ResizeHandle, useFileStaleness } from '@moonshot-ai/app-components';
+import { Icon, Kbd } from '@moonshot-ai/app-ui';
 import { useNativeTerminal } from '../../composables/useNativeTerminal';
 import { createTerminalCloseGuard } from '../../lib/terminalCloseGuard';
 import { focusAfterTabClose } from './tabCloseFocus';
@@ -21,7 +22,7 @@ import type {
   TurnDiffTabPayload,
 } from '@moonshot-ai/app-client/panel';
 import { isTraceEnabled } from '@moonshot-ai/app-client/trace';
-import { panelCloseTargets, type PanelCloseAction } from '@moonshot-ai/app-client/panel';
+import { createSideChatCloseGuard, panelCloseTargets, type PanelCloseAction } from '@moonshot-ai/app-client/panel';
 import type { SelectionActionPayload } from '@moonshot-ai/app-client/lib';
 import { panelComponents } from './panelComponents';
 import { panelTabProps, type PanelAdapterCtx } from './panelAdapters';
@@ -53,6 +54,7 @@ const emit = defineEmits<{
 
 const { t } = useI18n();
 const isMobile = useIsMobile();
+const client = useKimiWebClient();
 const rootEl = ref<HTMLElement | null>(null);
 const shellEl = ref<HTMLElement | null>(null);
 const slideEnabled = computed(() => !isMobile.value && !props.panel.panelExpanded.value && !props.panel.panelDragging.value);
@@ -61,6 +63,7 @@ const { contentVisible, sliding, onTransitionEnd } = usePanelSlide({
   enabled: slideEnabled,
   element: rootEl,
   onGeometryChange: syncActiveBrowserBounds,
+  context: () => client.activeSessionId.value ?? client.activeWorkspaceId.value,
 });
 const { sliding: sidebarSliding } = usePanelSlide({
   visible: computed(() => !props.sidebarCollapsed),
@@ -68,7 +71,6 @@ const { sliding: sidebarSliding } = usePanelSlide({
   element: rootEl,
   onGeometryChange: syncActiveBrowserBounds,
 });
-const client = useKimiWebClient();
 const terminalStore = useNativeTerminal();
 const desktopBridge = hasDesktopBridge();
 const presentedTabs = computed(() => props.panel.panelTabs.value.filter(tab => {
@@ -87,6 +89,14 @@ function moveTerminalToBottom(tabId: string, index: number): void {
   if (ptyId !== undefined && terminalStore.moveTabToBottom(ptyId, index) !== null) props.panel.closeTab(tabId, { keepVisible: true });
 }
 const approveClose = createTerminalCloseGuard({ inspect: ids => terminalStore.inspect(ids), confirm, t });
+const approveSideChatClose = createSideChatCloseGuard({
+  hasActivity: (agentId) =>
+    client.sideChatRunningOf(agentId) ||
+    client.sideChatSendingOf(agentId) ||
+    client.sideChatTurnsOf(agentId).length > 0,
+  confirm,
+  t,
+});
 async function requestClose(action: PanelCloseAction, id?: string): Promise<void> {
   const targets = panelCloseTargets(presentedTabs.value, action, id);
   if (targets.length === 0) return;
@@ -97,6 +107,8 @@ async function requestClose(action: PanelCloseAction, id?: string): Promise<void
     ptyId: tab.type === 'term' ? (tab.payload as TermTabPayload | undefined)?.ptyId : undefined,
   })));
   if (!approved || session !== client.activeSessionId.value || workspace !== client.activeWorkspaceId.value) return;
+  const sideChatApproved = await approveSideChatClose(targets);
+  if (!sideChatApproved || session !== client.activeSessionId.value || workspace !== client.activeWorkspaceId.value) return;
   for (const tab of targets) {
     if (props.panel.panelTabs.value.some(current => current.id === tab.id && current.payload === tab.payload)) props.panel.closeTab(tab.id);
   }
@@ -171,7 +183,8 @@ const activeBinding = computed(() => {
     tab.type === 'turn-diff' && tab.payload !== undefined
       ? `${tab.id}:${(tab.payload as TurnDiffTabPayload).turnId}:${(tab.payload as TurnDiffTabPayload).change.path}`
       : tab.id;
-  return { tabId: tab.id, key, component, props: bindings, cached: tab.type === 'agent' };
+  const cache = tab.type === 'agent' || tab.type === 'turn-diff' ? tab.type : null;
+  return { tabId: tab.id, key, component, props: bindings, cache };
 });
 
 const termBindings = computed(() =>
@@ -407,7 +420,7 @@ async function browserShortcut(action: 'reload' | 'new-tab' | 'focus-address'): 
 }
 
 const pfcHostEl = ref<HTMLElement | null>(null);
-defineExpose({ focusSideChatInput, openBrowserUrl, browserShortcut, openLauncherTab: onAddTab, rootEl, pfcHostEl });
+defineExpose({ focusSideChatInput, openBrowserUrl, browserShortcut, requestClose, openLauncherTab: onAddTab, rootEl, pfcHostEl });
 const pfcHostH = ref(0);
 let pfcHostRO: ResizeObserver | null = null;
 watch(pfcHostEl, (el, prev) => {
@@ -505,6 +518,8 @@ watch(
           :browser-id="binding.browserId"
           :active="browserActive(binding.tabId)"
           :occluded="browserOccluded"
+          :expanded="panel.panelExpanded.value"
+          @toggle-expanded="panel.toggleExpanded()"
           @title-change="panel.updateBrowserTabTitle(binding.tabId, $event)"
           @favicon-change="panel.updateBrowserTabFavicon(binding.tabId, $event)"
           @loading-change="panel.updateBrowserTabLoading(binding.tabId, $event)"
@@ -522,7 +537,16 @@ watch(
         <KeepAlive :max="6">
           <component
             :is="activeBinding.component"
-            v-if="activeBinding?.cached"
+            v-if="activeBinding?.cache === 'agent'"
+            :key="activeBinding.key"
+            ref="activePanelRef"
+            v-bind="activeBinding.props"
+          />
+        </KeepAlive>
+        <KeepAlive :max="2">
+          <component
+            :is="activeBinding.component"
+            v-if="activeBinding?.cache === 'turn-diff'"
             :key="activeBinding.key"
             ref="activePanelRef"
             v-bind="activeBinding.props"
@@ -530,7 +554,7 @@ watch(
         </KeepAlive>
         <component
           :is="activeBinding.component"
-          v-if="activeBinding && !activeBinding.cached"
+          v-if="activeBinding && activeBinding.cache === null"
           :key="activeBinding.key"
           ref="activePanelRef"
           v-bind="activeBinding.props"
@@ -545,6 +569,18 @@ watch(
           @open="onAddTab"
         />
       </div>
+      <button
+        v-if="!isMobile && panel.panelExpanded.value && panel.activeTab.value?.type !== 'browser'"
+        type="button"
+        class="pt-restore"
+        :aria-label="t('panel.collapse')"
+        :title="t('panel.collapse')"
+        @click="panel.toggleExpanded()"
+      >
+        <Icon name="collapse" size="sm" />
+        <span>{{ t('panel.collapse') }}</span>
+        <Kbd :keys="['escape']" />
+      </button>
       <div ref="pfcHostEl" class="pfc-host" />
     </div>
   </aside>
@@ -564,7 +600,7 @@ watch(
   min-width: 0;
   min-height: 0;
   width: 0;
-  background: var(--bg);
+  background: var(--color-bg);
   overflow: hidden;
   position: relative;
 }
@@ -622,7 +658,7 @@ watch(
 }
 .global-preview:not(.mobile) .pt-shell {
   width: var(--preview-w);
-  border-left: var(--p-hairline) solid var(--line);
+  border-left: var(--p-hairline) solid var(--color-line);
 }
 .global-preview:not(.mobile).expanded .pt-shell {
   width: auto;
@@ -631,6 +667,44 @@ watch(
 .pt-body {
   flex: 1;
   min-height: 0;
+}
+.pt-restore {
+  position: absolute;
+  top: calc(var(--panel-head-h, 48px) * 2 + var(--space-4));
+  right: var(--space-4);
+  z-index: var(--z-sticky);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  height: 28px;
+  padding: 0 var(--space-2) 0 var(--space-3);
+  border: var(--p-hairline) solid var(--color-line);
+  border-radius: var(--radius-full);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-sm);
+  color: var(--color-text-muted);
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  -webkit-app-region: no-drag;
+  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+}
+.pt-restore:hover {
+  background: var(--color-surface-raised);
+  color: var(--color-text);
+}
+.pt-restore:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+.pt-restore :deep(svg) {
+  width: var(--p-ic-md);
+  height: var(--p-ic-md);
+  flex: none;
 }
 .pfc-host {
   position: absolute;

@@ -1,11 +1,14 @@
+import { getClientApi } from './api';
 import { ref } from 'vue';
+import type { ReadRequestOptions } from '@moonshot-ai/app-core/api';
 import type { BootStage } from '@moonshot-ai/app-core/lib';
 import { isSessionAdminLocation, logError, logInfo, logWarn, readSessionIdFromLocation } from '@moonshot-ai/app-core/lib';
-import { getKimiWebApi, traceKeyEvent } from './deps';
+import { traceKeyEvent } from '../lib/trace';
 import { authStore, type AuthCheckResult } from '../stores/auth';
 import { configStore } from '../stores/config';
 import { modelsStore } from '../stores/models';
 import { modelSwitchConfirmStore } from '../stores/modelSwitchConfirm';
+import { effortSwitchStore } from '../stores/effortSwitch';
 import { sessionListStore, type FiredSessionGroupPage } from '../stores/sessionList';
 import { sessionViewsStore } from '../stores/sessionViews';
 import { sessionsStore } from '../stores/sessions';
@@ -16,7 +19,7 @@ import type { ExtendedState } from './types';
 import type { UseSessionSelection } from './sessionSelection';
 import { routeLocation } from './sessionRoute';
 import { resetObservationScopes } from './observationScope';
-import { loadPinnedSessions } from '@moonshot-ai/app-core/lib';
+import { followUiPreferences, loadPinnedSessions, UI_PREFERENCE_KEYS } from '@moonshot-ai/app-core/lib';
 
 const FIRST_LOAD_AUTH_RETRY_MS = 2000;
 const BOOT_STEP_PENDING_LOG_MS = 10_000;
@@ -104,6 +107,19 @@ export function createWorkspaceBoot(rawState: ExtendedState, deps: WorkspaceBoot
   let controller: AbortController | undefined;
   let loadGeneration = 0;
 
+  function backfillPinnedSessions(options: ReadRequestOptions & { signal: AbortSignal }): void {
+    for (const id of loadPinnedSessions()) {
+      if (sessionsStore().sessions.some((s) => s.id === id)) continue;
+      void deps.sessionSelection.backfillPinnedSession(id, options).then((outcome) => {
+        if (!options.signal.aborted && outcome === 'stale') deps.unpinSessions([id]);
+      }).catch(() => {});
+    }
+  }
+
+  followUiPreferences([UI_PREFERENCE_KEYS.sidebarPinnedSessions], () => {
+    if (initialized.value && !rawState.loading) backfillPinnedSessions(sessionListStore().backgroundReadOptions());
+  });
+
   function cancel(): void {
     controller?.abort();
     controller = undefined;
@@ -163,11 +179,13 @@ export function createWorkspaceBoot(rawState: ExtendedState, deps: WorkspaceBoot
       }
       options.signal.throwIfAborted();
       bootRetries.value = 0;
-      const api = getKimiWebApi();
+      const api = getClientApi();
       deps.connectEventsIfNeeded?.();
       bootStage.value = 'server';
       void modelsStore().loadCatalogProviders();
+      void deps.modelProvider.loadProviders();
       void modelSwitchConfirmStore().refresh({ signal: run.signal });
+      void effortSwitchStore().refresh({ signal: run.signal });
       await Promise.all([
         trace('server', 'health', () => api.getHealth()).catch(() => null),
         trace('server', 'server-meta', (reportError) => configStore().refreshServerMeta(reportError)),
@@ -280,12 +298,7 @@ export function createWorkspaceBoot(rawState: ExtendedState, deps: WorkspaceBoot
             sessionListStore().hasArchiveTombstone(id)) return;
         });
       }
-      for (const id of loadPinnedSessions()) {
-        if (sessionsStore().sessions.some((s) => s.id === id)) continue;
-        void deps.sessionSelection.backfillPinnedSession(id, backgroundOptions).then((outcome) => {
-          if (!backgroundOptions.signal.aborted && outcome === 'stale') deps.unpinSessions([id]);
-        }).catch(() => {});
-      }
+      backfillPinnedSessions(backgroundOptions);
       if (refreshFlat) {
         rawState.flatSessionsSeeded = false;
         rawState.flatSessionsNextPageToken = null;

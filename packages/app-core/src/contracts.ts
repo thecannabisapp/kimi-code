@@ -1,8 +1,44 @@
 
-import type { InjectionKey, Ref } from 'vue';
-export const HistoryScrollKey: InjectionKey<(container: HTMLElement, delta: number) => void> = Symbol('history-scroll');
-export const HistoryAllKey: InjectionKey<Readonly<Ref<boolean>>> = Symbol('history-all');
+import type { InjectionKey, Ref, ShallowRef } from 'vue';
+import type { AnchorPath, AuxKind, LayoutModel, NavigateOptions, ScrollController } from './lib/transcriptScroll';
+export type AppNoticePosition = 'top-center' | 'top-right' | 'bottom-center' | 'bottom-right';
+
+export interface AppNoticeDetail {
+  label: string;
+  value: string;
+}
+
+export interface AppNoticeCopyLink {
+  label: string;
+  copiedLabel: string;
+  url: string;
+}
+
 export const HistoryStateKey: InjectionKey<Map<string, unknown>> = Symbol('history-state');
+export const PinScrollKey: InjectionKey<(el: HTMLElement, ms?: number) => void> = Symbol('pinScroll');
+
+export type TranscriptRefreshSource = 'scroll' | 'model';
+
+export interface TranscriptListHandle {
+  readonly root: HTMLElement;
+  applyLayout(): void;
+  refresh(source: TranscriptRefreshSource, defer?: boolean): void;
+}
+
+export interface TranscriptScrollHost {
+  readonly model: LayoutModel;
+  readonly scroller: Readonly<Ref<HTMLElement | null>>;
+  readonly controller: Readonly<ShallowRef<ScrollController | null>>;
+  touch(): boolean;
+  attachList(handle: TranscriptListHandle): () => void;
+  observeRow(key: string, el: HTMLElement | null): void;
+  observeAux(kind: AuxKind, el: HTMLElement | null, id?: string): void;
+  resolveAnchor(path: AnchorPath): HTMLElement | null;
+  navigate(path: AnchorPath, options?: NavigateOptions): Promise<void>;
+  sync(): void;
+}
+
+export const TranscriptScrollKey: InjectionKey<TranscriptScrollHost> = Symbol('transcript-scroll');
 export interface ClientIdentity {
   readonly clientId: string;
   readonly clientName: string;
@@ -108,6 +144,12 @@ export interface FileLinkTarget {
 export type OpenFileLink = (target: FileLinkTarget, open: (target: FileLinkTarget) => void) => void;
 
 export const OpenFileLinkKey: InjectionKey<OpenFileLink | undefined> = Symbol('openFileLink');
+
+export type OpenSessionLink = (sessionId: string) => void;
+
+export type ResolveOpenSessionLink = () => OpenSessionLink | undefined;
+
+export const OpenSessionLinkKey: InjectionKey<ResolveOpenSessionLink> = Symbol('openSessionLink');
 
 export type OpenHtmlFileInPanel = (target: FileLinkTarget) => void;
 

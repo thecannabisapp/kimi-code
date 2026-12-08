@@ -3,7 +3,7 @@ import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { app } from 'electron';
-import type { MainWindow } from '../window/main-window';
+import type { MainWindow } from '../window/window-registry';
 import { resolveKimiHome } from '@moonshot-ai/kimi-code-sdk';
 import { serverTokenPath } from '@moonshot-ai/kap-server';
 
@@ -18,6 +18,7 @@ import { dataUrl, errorHtml, updateTimeoutHtml, waitingHtml } from '../app/scree
 import { diagnosticRoots, log, logStartup, redactUrlForLog } from '../diagnostics/log';
 import { trackDesktopEvent } from '../diagnostics/track';
 import { restoreRemoteControlOnStartup } from './remote-control-restore';
+import { continueSessionsAfterRestart } from './session-continue';
 import { IPC } from '../ipc/ipc-channels';
 import type { StartupConnectResultEvent } from '../diagnostics/telemetry-events';
 
@@ -80,6 +81,10 @@ async function waitForWebAssets(win: MainWindow): Promise<WebAssetsWaitOutcome> 
 
 export function embeddedServerOrigin(): string | null {
   return serverHandle?.origin ?? null;
+}
+
+export function recoverServerHosts(): void {
+  serverHandle?.recoverHosts();
 }
 
 export function readServerToken(): string | undefined {
@@ -220,6 +225,7 @@ async function connectOnce(win: MainWindow): Promise<void> {
         }
         failureStage = 'load_url';
         log.info(`[kimi-desktop] connected to ${activeHandle.origin}`);
+        void continueSessionsAfterRestart(activeHandle.origin, desktopServerSecret());
       } else {
         log.info(`[kimi-desktop] reusing embedded server ${activeHandle.origin}`);
       }

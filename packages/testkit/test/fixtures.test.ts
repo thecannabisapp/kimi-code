@@ -1,23 +1,337 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { request as httpRequest } from 'node:http';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
+import { chmod, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
+import type { Readable } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
 
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { describe, expect, it } from 'vitest';
 
 import { WaitTimeoutError } from '#/errors';
+import { CLI_BUILD_ENV, KIMI_SERVICE_URL, kimiCliBuild, kimiCliCommand, kimiCliEnv, kimiServiceStubs } from '#/fixtures/cli';
 import { kimiConfigToml, mergeKimiConfig } from '#/fixtures/config';
-import { isolateProcessEnv, TEST_ENV_DEFAULTS, testEnv } from '#/fixtures/env';
-import { createTestHome } from '#/fixtures/home';
+import { expectGolden, jsonDifferences, REFRESH_ENV, stableJson } from '#/fixtures/golden';
+import { isolateProcessEnv, TEST_ENV_DEFAULTS, testEnv, UNIT_TEST_SWITCHES } from '#/fixtures/env';
+import { bashPathOf, createGitRepository, createGitWorktree, runGit } from '#/fixtures/git';
+import { createTestHome, osHomeEnv, type TestHome } from '#/fixtures/home';
+import { fakeMcpServer, readMcpCalls, readMcpStarts, writeMcpConfig, type McpServerEntry } from '#/fixtures/mcp';
+import { startFakeMcpHttpServer } from '#/fixtures/mcp-http';
 import { BROKEN_DATA_URLS, dataUrl, mp4Header, ONE_PIXEL_PNG_BASE64, solidPng } from '#/fixtures/media';
 import { installNetworkGuard, isLoopback, tcpTargetOf } from '#/fixtures/network';
-import { createNormalizer, normalize } from '#/fixtures/normalize';
+import { createNormalizer, FIXED_TIME, normalize, slashPathOf } from '#/fixtures/normalize';
+import { killProcessTree, readNetworkViolations, TestProcess, type StartTestProcessOptions } from '#/fixtures/process';
+import { repoPath } from '#/fixtures/repo';
+import { contentDigest, directoryChanges, snapshotDirectory } from '#/fixtures/snapshot';
 import { deferred, gate, until, waitForEvent } from '#/fixtures/wait';
+
+const BLOCKED_CONNECTION = `await new Promise((resolve) => {
+  connect({ host: 'blocked.example.test', port: 443, lookup: (_host, _options, callback) => callback(new Error('lookup disabled')) }).once('error', resolve);
+});`;
+
+async function startScript(home: TestHome, source: string, options: Partial<StartTestProcessOptions> = {}): Promise<TestProcess> {
+  const entry = join(home.root, `probe-${Math.random().toString(36).slice(2)}.mjs`);
+  await writeFile(entry, `import { connect } from 'node:net';\n${source}\n`);
+  return TestProcess.start({ label: 'probe', command: { entry }, cwd: home.workspace, env: testEnv(), logDir: home.root, ...options });
+}
+
+describe('bashPathOf', () => {
+  it('spells a Windows path the way Git Bash prints the working directory', () => {
+    expect(bashPathOf('C:\\Users\\me\\app', 'win32')).toBe('/c/Users/me/app');
+    expect(bashPathOf('D:/work/app', 'win32')).toBe('/d/work/app');
+  });
+
+  it('keeps a POSIX path as it is', () => {
+    expect(bashPathOf('/tmp/app', 'linux')).toBe('/tmp/app');
+    expect(bashPathOf('/private/var/app', 'darwin')).toBe('/private/var/app');
+  });
+});
+
+describe('slashPathOf', () => {
+  it('spells a Windows path with forward slashes, the form the engine reports host paths in', () => {
+    expect(slashPathOf('C:\\Users\\me\\app')).toBe('C:/Users/me/app');
+    expect(slashPathOf('\\\\server\\share\\app')).toBe('//server/share/app');
+  });
+
+  it('keeps a path that already uses forward slashes as it is', () => {
+    expect(slashPathOf('/tmp/app')).toBe('/tmp/app');
+    expect(slashPathOf('D:/work/app')).toBe('D:/work/app');
+  });
+});
+
+describe('createGitWorktree', () => {
+  it('commits the given files in the main checkout and checks them out in a linked worktree', async () => {
+    const home = await createTestHome('git-worktree');
+    try {
+      const layout = {
+        main: join(home.workspace, 'app'),
+        worktree: join(home.workspace, 'app-fix'),
+      };
+
+      expect(await createGitWorktree(layout, { files: { 'src/tracked.txt': 'one\n' } })).toEqual(layout);
+
+      expect(await readFile(join(layout.worktree, 'src', 'tracked.txt'), 'utf8')).toBe('one\n');
+      expect(await readFile(join(layout.worktree, '.git'), 'utf8')).toMatch(/^gitdir: .*worktrees[\\/]app-fix\s*$/);
+      expect(existsSync(join(layout.main, '.git', 'HEAD'))).toBe(true);
+    } finally {
+      await home.remove();
+    }
+  });
+});
+
+describe('createGitRepository', () => {
+  it('commits each branch on top of main and leaves main checked out, so runGit can switch to a branch like a user', async () => {
+    const home = await createTestHome('git-branches');
+    try {
+      const dir = join(home.workspace, 'app');
+      await createGitRepository(dir, { files: { 'notes.txt': 'alpha\n' }, branches: { feature: { 'notes.txt': 'beta\n' } } });
+
+      expect((await runGit(dir, ['symbolic-ref', '--short', 'HEAD'])).trim()).toBe('main');
+      expect((await runGit(dir, ['config', '--local', '--get', 'core.autocrlf'])).trim()).toBe('false');
+      expect(await readFile(join(dir, 'notes.txt'), 'utf8')).toBe('alpha\n');
+      await runGit(dir, ['checkout', '-q', 'feature']);
+      expect(await readFile(join(dir, 'notes.txt'), 'utf8')).toBe('beta\n');
+      expect((await runGit(dir, ['status', '--porcelain'])).trim()).toBe('');
+    } finally {
+      await home.remove();
+    }
+  });
+});
+
+describe('TestProcess', () => {
+  it('refuses to start an entry that does not exist', async () => {
+    const home = await createTestHome('testkit-process');
+    try {
+      const entry = join(home.root, 'missing.mjs');
+      expect(() => TestProcess.start({ label: 'probe', command: { entry }, cwd: home.workspace, env: testEnv(), logDir: home.root }))
+        .toThrow(`probe cannot start: ${entry} does not exist`);
+    } finally {
+      await home.remove();
+    }
+  });
+
+  it('drains a large output, finds the ready line and reports a connection the child swallowed', async () => {
+    const home = await createTestHome('testkit-process');
+    try {
+      const child = await startScript(home, [
+        "console.log('starting');",
+        'console.log(JSON.stringify({ ready: true }));',
+        "process.stdout.write('x'.repeat(2 * 1024 * 1024) + '\\n');",
+        BLOCKED_CONNECTION,
+        "process.stderr.write('finished\\n');",
+      ].join('\n'));
+      expect(JSON.parse(await child.waitForLine((line) => line.startsWith('{')))).toEqual({ ready: true });
+      await expect(child.closed).resolves.toEqual({ code: 0, signal: null });
+      expect(child.stderrTail()).toBe('finished\n');
+      await expect(child.networkViolations()).resolves.toEqual(['blocked.example.test:443']);
+    } finally {
+      await home.remove();
+    }
+  }, 20_000);
+
+  it('keeps the connections a child tried before it was killed', async () => {
+    const home = await createTestHome('testkit-process');
+    try {
+      const child = await startScript(home, [BLOCKED_CONNECTION, "console.log('ready');", 'setInterval(() => {}, 60_000);'].join('\n'));
+      await child.waitForLine((line) => line === 'ready');
+      const exit = await child.forceKill();
+      expect(process.platform === 'win32' ? exit.code !== 0 : exit.signal === 'SIGKILL').toBe(true);
+      await expect(child.networkViolations()).resolves.toEqual(['blocked.example.test:443']);
+    } finally {
+      await home.remove();
+    }
+  }, 20_000);
+
+  it('answers stubbed fetches inside the child and still blocks the rest', async () => {
+    const home = await createTestHome('testkit-process');
+    try {
+      const child = await startScript(home, [
+        "const stubbed = await fetch('http://stub.example.test/configs', { method: 'POST', body: '{}' });",
+        "const other = await fetch('http://other.example.test/').then(() => 'connected', (error) => error.cause?.code ?? error.message);",
+        'console.log(JSON.stringify({ stubbed: stubbed.status, other }));',
+      ].join('\n'), { fetchStubs: [{ method: 'post', url: 'http://stub.example.test/configs', status: 404 }] });
+      expect(JSON.parse(await child.waitForLine((line) => line.startsWith('{')))).toEqual({ stubbed: 404, other: 'ECONNREFUSED' });
+      await expect(child.closed).resolves.toEqual({ code: 0, signal: null });
+      await expect(child.networkViolations()).resolves.toEqual(['other.example.test:80']);
+    } finally {
+      await home.remove();
+    }
+  }, 20_000);
+
+  it('answers every URL under a stubbed prefix and nothing beside it', async () => {
+    const home = await createTestHome('testkit-process');
+    try {
+      const child = await startScript(home, [
+        "const status = async (url) => fetch(url).then((response) => response.status, (error) => error.cause?.code ?? error.message);",
+        "const nested = await status('http://cdn.example.test/tools/fd/v1/fd.tar.gz');",
+        "const sibling = await status('http://cdn.example.test/tools/rg/v1/rg.tar.gz');",
+        "const exact = await status('http://exact.example.test/api.json?page=2');",
+        'console.log(JSON.stringify({ nested, sibling, exact }));',
+      ].join('\n'), {
+        fetchStubs: [
+          { method: 'GET', url: 'http://cdn.example.test/tools/fd/', status: 404, prefix: true },
+          { method: 'GET', url: 'http://exact.example.test/api.json', status: 404 },
+        ],
+      });
+      expect(JSON.parse(await child.waitForLine((line) => line.startsWith('{')))).toEqual({ nested: 404, sibling: 'ECONNREFUSED', exact: 'ECONNREFUSED' });
+      await expect(child.closed).resolves.toEqual({ code: 0, signal: null });
+      await expect(child.networkViolations()).resolves.toEqual(['cdn.example.test:80', 'exact.example.test:80']);
+    } finally {
+      await home.remove();
+    }
+  }, 20_000);
+
+  it('rejects a line wait as soon as the child exits and shows its stderr', async () => {
+    const home = await createTestHome('testkit-process');
+    try {
+      const child = await startScript(home, "process.stderr.write('boom\\n');\nprocess.exit(3);");
+      await expect(child.waitForLine(() => false, { description: 'the ready line' })).rejects.toThrow(
+        /probe exited before printing the ready line\nprobe pid=\d+ exit=3 signal=null\nstderr:\nboom/,
+      );
+    } finally {
+      await home.remove();
+    }
+  }, 20_000);
+
+  it('lets a Node grandchild that inherits the preload start and records its connections too', async () => {
+    const home = await createTestHome('testkit-process');
+    try {
+      const grandchild = `${BLOCKED_CONNECTION.replaceAll('\n', ' ')} console.log('grandchild done');`;
+      const child = await startScript(home, [
+        "import { execFileSync } from 'node:child_process';",
+        `const output = execFileSync(process.execPath, [...process.execArgv, '--input-type=module', '-e', ${JSON.stringify(`import { connect } from 'node:net'; ${grandchild}`)}], { encoding: 'utf8' });`,
+        'process.stdout.write(output);',
+      ].join('\n'));
+      await expect(child.waitForLine((line) => line === 'grandchild done')).resolves.toBe('grandchild done');
+      await expect(child.closed).resolves.toEqual({ code: 0, signal: null });
+      await expect(child.networkViolations()).resolves.toEqual(['blocked.example.test:443']);
+    } finally {
+      await home.remove();
+    }
+  }, 20_000);
+
+  it('reaps the process group of a child that already exited while a grandchild still holds its output', async () => {
+    const home = await createTestHome('testkit-process');
+    try {
+      const child = await startScript(home, [
+        "import { spawn } from 'node:child_process';",
+        "spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000)'], { stdio: ['ignore', 'inherit', 'inherit'] });",
+        "console.log('spawned');",
+        'process.exit(0);',
+      ].join('\n'));
+      await child.waitForLine((line) => line === 'spawned');
+      await until('the child exited while its grandchild holds the pipe', () => child.exited);
+      expect(child.exit()).toBeUndefined();
+      await expect(child.forceKill()).resolves.toEqual({ code: 0, signal: null });
+    } finally {
+      await home.remove();
+    }
+  }, 20_000);
+
+  it('fails closed when a child never loaded the network guard preload', async () => {
+    const home = await createTestHome('testkit-process');
+    try {
+      await expect(readNetworkViolations(join(home.root, 'missing.log'), 'KAP server')).rejects.toThrow(
+        /KAP server did not load the testkit network guard preload/,
+      );
+    } finally {
+      await home.remove();
+    }
+  });
+});
+
+describe('child process environment', () => {
+  it('points every OS home variable at the test home', () => {
+    expect(osHomeEnv('/tmp/os-home')).toEqual({
+      HOME: '/tmp/os-home',
+      USERPROFILE: '/tmp/os-home',
+      XDG_CONFIG_HOME: join('/tmp/os-home', '.config'),
+      XDG_CACHE_HOME: join('/tmp/os-home', '.cache'),
+      XDG_DATA_HOME: join('/tmp/os-home', '.local', 'share'),
+      APPDATA: join('/tmp/os-home', 'AppData', 'Roaming'),
+      LOCALAPPDATA: join('/tmp/os-home', 'AppData', 'Local'),
+    });
+  });
+
+  it('isolates the CLI from the host and points Kimi services at a host the guard blocks', async () => {
+    const home = await createTestHome('testkit-cli-env');
+    const restore = isolateProcessEnv({ set: { KIMI_CODE_EXPERIMENTAL_FLAG: '1', OPENAI_API_KEY: 'sk-real' } });
+    try {
+      const env = kimiCliEnv(home, { COLUMNS: '100' });
+      expect(env).toMatchObject({
+        ...osHomeEnv(home.home),
+        KIMI_CODE_HOME: home.dataDir,
+        KIMI_CODE_BASE_URL: KIMI_SERVICE_URL,
+        KIMI_CODE_NO_AUTO_UPDATE: '1',
+        COLUMNS: '100',
+      });
+      expect(env).not.toHaveProperty('KIMI_CODE_EXPERIMENTAL_FLAG');
+      expect(env).not.toHaveProperty('OPENAI_API_KEY');
+      expect(existsSync(repoPath('apps', 'kimi-code', 'src', 'main.ts'))).toBe(true);
+      expect(kimiServiceStubs()).toEqual([
+        { method: 'POST', url: `${KIMI_SERVICE_URL}/client_configs`, status: 404 },
+        { method: 'POST', url: `${KIMI_SERVICE_URL}/resource_configs`, status: 404 },
+      ]);
+    } finally {
+      restore();
+      await home.remove();
+    }
+  });
+
+  it('runs the CLI from source unless the built bundle is asked for', () => {
+    expect(kimiCliBuild(undefined)).toBe('source');
+    expect(kimiCliBuild('')).toBe('source');
+    expect(kimiCliBuild('source')).toBe('source');
+    expect(kimiCliBuild('dist')).toBe('dist');
+    expect(() => kimiCliBuild('built')).toThrow('TESTKIT_CLI_BUILD must be "source" or "dist", got "built"');
+    expect(kimiCliCommand('source')).toMatchObject({ entry: repoPath('apps', 'kimi-code', 'src', 'main.ts'), env: { KIMI_CODE_DEV_SERVER: '1' } });
+    expect(kimiCliCommand('dist')).toEqual({ entry: repoPath('apps', 'kimi-code', 'dist', 'main.mjs') });
+    const restore = isolateProcessEnv({ set: { [CLI_BUILD_ENV]: 'dist' } });
+    try {
+      expect(kimiCliCommand()).toEqual(kimiCliCommand('dist'));
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe('killProcessTree', () => {
+  it.each([0, 1, -1, NaN])('rejects an invalid child PID %s', pid => {
+    expect(() => killProcessTree(pid)).toThrow(RangeError);
+  });
+
+  it('reaps a process group even when a grandchild holds its output pipe open', async () => {
+    const grandchildCode = "process.stdout.write(String(process.pid) + '\\n'); setInterval(() => {}, 60_000)";
+    const parentCode = `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(grandchildCode)}], { stdio: ['ignore', 1, 2] })`;
+    const child = spawn(process.execPath, ['-e', parentCode], {
+      detached: process.platform !== 'win32',
+      stdio: 'pipe',
+    });
+    const stdout = child.stdout.setEncoding('utf8');
+    let grandchildPid: number | undefined;
+    try {
+      const [data] = await once(stdout, 'data', { signal: AbortSignal.timeout(5_000) });
+      grandchildPid = Number(String(data).trim());
+      expect(grandchildPid).toBeGreaterThan(1);
+      const closed = once(child, 'close', { signal: AbortSignal.timeout(5_000) });
+      killProcessTree(child.pid!);
+      const [code, signal] = await closed;
+      expect(code !== 0 || signal !== null).toBe(true);
+      grandchildPid = undefined;
+    } finally {
+      if (grandchildPid !== undefined && grandchildPid > 1) killProcessTree(grandchildPid);
+      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) killProcessTree(child.pid);
+    }
+  }, 15_000);
+});
 
 describe('testEnv', () => {
   it('drops KIMI_ variables, vendor keys and proxies, then applies the test defaults', () => {
@@ -42,6 +356,15 @@ describe('testEnv', () => {
     expect(env['KIMI_SHELL_PATH']).toBe('/bin/zsh');
     expect(env['KIMI_CODE_HOME']).toBe('/tmp/home');
     expect(env).not.toHaveProperty('KIMI_DISABLE_TELEMETRY');
+  });
+
+  it('applies the unit-test switches by default and drops them when each is set to undefined', () => {
+    const switches = Object.keys(UNIT_TEST_SWITCHES);
+    expect(switches.length).toBeGreaterThan(0);
+    expect(testEnv({ base: {} })).toMatchObject(UNIT_TEST_SWITCHES);
+    const productDefaults = testEnv({ base: {}, set: Object.fromEntries(switches.map((name) => [name, undefined])) });
+    for (const name of switches) expect(productDefaults).not.toHaveProperty(name);
+    expect(productDefaults['KIMI_DISABLE_TELEMETRY']).toBe('1');
   });
 
   it('isolates process.env and restores it exactly', () => {
@@ -131,6 +454,87 @@ describe('createTestHome', () => {
   });
 });
 
+describe('snapshotDirectory', () => {
+  it('reports exactly the files that were added, removed or changed between two snapshots', async () => {
+    const home = await createTestHome('testkit-snapshot');
+    try {
+      await mkdir(join(home.workspace, 'nested'));
+      await Promise.all([
+        writeFile(join(home.workspace, 'kept.txt'), 'kept\n'),
+        writeFile(join(home.workspace, 'edited.txt'), 'old\n'),
+        writeFile(join(home.workspace, 'nested', 'removed.txt'), 'gone\n'),
+      ]);
+      const before = await snapshotDirectory(home.workspace);
+      expect(before).toEqual({
+        'edited.txt': contentDigest('old\n'),
+        'kept.txt': contentDigest('kept\n'),
+        'nested/removed.txt': contentDigest('gone\n'),
+      });
+      expect(directoryChanges(before, await snapshotDirectory(home.workspace))).toEqual([]);
+
+      await Promise.all([
+        writeFile(join(home.workspace, 'edited.txt'), 'new\n'),
+        writeFile(join(home.workspace, 'nested', 'added.txt'), 'fresh\n'),
+        rm(join(home.workspace, 'nested', 'removed.txt')),
+      ]);
+      expect(directoryChanges(before, await snapshotDirectory(home.workspace))).toEqual([
+        { path: 'edited.txt', kind: 'changed' },
+        { path: 'nested/added.txt', kind: 'added' },
+        { path: 'nested/removed.txt', kind: 'removed' },
+      ]);
+    } finally {
+      await home.remove();
+    }
+  });
+
+  it('leaves a skipped top-level directory unread, so files that git creates and removes there cannot break the snapshot', async () => {
+    const home = await createTestHome('testkit-snapshot');
+    const git = join(home.workspace, '.git');
+    try {
+      await mkdir(join(git, 'objects'), { recursive: true });
+      await Promise.all([writeFile(join(home.workspace, 'notes.txt'), 'kept\n'), writeFile(join(git, 'index.lock'), 'held\n')]);
+      await chmod(git, 0o000);
+      expect(await snapshotDirectory(home.workspace, { skip: ['.git'] })).toEqual({ 'notes.txt': contentDigest('kept\n') });
+    } finally {
+      await chmod(git, 0o755);
+      await home.remove();
+    }
+  });
+
+  it('tells a rewritten file with the same bytes from a changed one', async () => {
+    const home = await createTestHome('testkit-snapshot');
+    try {
+      await writeFile(join(home.workspace, 'a.txt'), 'same\n');
+      const before = await snapshotDirectory(home.workspace);
+      await writeFile(join(home.workspace, 'a.txt'), 'same\n');
+      expect(directoryChanges(before, await snapshotDirectory(home.workspace))).toEqual([]);
+      expect(directoryChanges(before, { 'a.txt': contentDigest('same') })).toEqual([{ path: 'a.txt', kind: 'changed' }]);
+    } finally {
+      await home.remove();
+    }
+  });
+
+  it('reports a file named like an Object.prototype member as added or removed, not changed', () => {
+    const digest = contentDigest('content\n');
+    expect(directoryChanges({}, { constructor: digest, toString: digest })).toEqual([
+      { path: 'constructor', kind: 'added' },
+      { path: 'toString', kind: 'added' },
+    ]);
+    expect(directoryChanges({ constructor: digest }, {})).toEqual([{ path: 'constructor', kind: 'removed' }]);
+  });
+
+  it.runIf(process.platform !== 'win32')('records a symbolic link by its target instead of following it', async () => {
+    const home = await createTestHome('testkit-snapshot');
+    try {
+      await writeFile(join(home.workspace, 'target.txt'), 'content\n');
+      await symlink('target.txt', join(home.workspace, 'link.txt'));
+      expect(await snapshotDirectory(home.workspace)).toEqual({ 'link.txt': 'link:target.txt', 'target.txt': contentDigest('content\n') });
+    } finally {
+      await home.remove();
+    }
+  });
+});
+
 describe('media fixtures', () => {
   it('builds a valid solid PNG of the requested size', () => {
     const png = solidPng(3, 2, [0, 128, 255, 255]);
@@ -176,6 +580,25 @@ describe('normalize', () => {
       { paths: { '<home>': '/var/folders/x/home' } },
     );
     expect(value).toEqual(['<home>/a.txt', '<home>/b.txt', 'C:<home>', 'one\ntwo']);
+  });
+
+  it('keeps one token per value across keys, ID arrays and inline UUIDs', () => {
+    const normalizer = createNormalizer({ idKeys: ['item_id', 'prompt_ids'] });
+    const prompt = '0f8fad5b-d9cb-469f-a165-70867728950e';
+    expect(normalizer({ item_id: prompt, prompt_ids: [prompt, 'p-2'], text: `see ${prompt.toUpperCase()}` })).toEqual({
+      item_id: '<item_id:1>',
+      prompt_ids: ['<item_id:1>', '<prompt_ids:1>'],
+      text: 'see <item_id:1>',
+    });
+  });
+
+  it('can keep time fields parseable for consumers that read them', () => {
+    const value = normalize(
+      { created_at: '2026-11-19T08:00:00.000Z', duration_ms: 1234, note: 'at 2026-11-19T08:00:00Z' },
+      { timeKeys: ['created_at', 'duration_ms'], timePlaceholder: 'fixed' },
+    );
+    expect(value).toEqual({ created_at: FIXED_TIME, duration_ms: 0, note: `at ${FIXED_TIME}` });
+    expect(Number.isNaN(Date.parse(value.created_at))).toBe(false);
   });
 
   it('tokenizes chosen keys and keeps numbering across calls of one normalizer', () => {
@@ -305,6 +728,222 @@ describe('network guard', () => {
   });
 });
 
+describe('fake MCP server', () => {
+  it('answers the official MCP client over stdio and logs every call', async () => {
+    const home = await createTestHome('fake-mcp');
+    try {
+      const callLog = join(home.root, 'mcp-calls.jsonl');
+      const entry = fakeMcpServer('docs', {
+        callLog,
+        tools: [
+          { name: 'search', description: 'Search the docs.', inputSchema: { properties: { query: { type: 'string' } }, required: ['query'] }, reply: 'found 2 pages' },
+          { name: 'ping' },
+        ],
+      });
+      const client = new Client({ name: 'testkit-test', version: '0.0.0' });
+      await client.connect(new StdioClientTransport({ command: entry.command, args: [...entry.args] }));
+      try {
+        expect((await client.listTools()).tools).toEqual([
+          { name: 'search', description: 'Search the docs.', inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } },
+          { name: 'ping', inputSchema: { type: 'object', properties: {} } },
+        ]);
+        expect(await client.callTool({ name: 'search', arguments: { query: 'cache' } })).toMatchObject({ content: [{ type: 'text', text: 'found 2 pages' }] });
+        expect(await client.callTool({ name: 'ping', arguments: {} })).toMatchObject({ content: [{ type: 'text', text: 'ping done' }] });
+        expect(await client.callTool({ name: 'missing', arguments: {} })).toMatchObject({ isError: true });
+      } finally {
+        await client.close();
+      }
+      expect(await readMcpCalls(callLog)).toEqual([
+        { server: 'docs', tool: 'search', arguments: { query: 'cache' } },
+        { server: 'docs', tool: 'ping', arguments: {} },
+        { server: 'docs', tool: 'missing', arguments: {} },
+      ]);
+    } finally {
+      await home.remove();
+    }
+  });
+
+  it('writes the mcp.json that the product reads, and reads no calls before the first one', async () => {
+    const home = await createTestHome('fake-mcp-config');
+    try {
+      const entry = fakeMcpServer('docs', { tools: [{ name: 'ping' }] });
+      const path = await writeMcpConfig(join(home.dataDir, 'mcp.json'), { docs: entry });
+      expect(JSON.parse(await readFile(path, 'utf8'))).toEqual({ mcpServers: { docs: { command: process.execPath, args: [...entry.args] } } });
+      expect(await readMcpCalls(join(home.root, 'never-written.jsonl'))).toEqual([]);
+      await writeMcpConfig(path, { docs: entry, wiki: { transport: 'http', url: 'http://127.0.0.1:9/mcp', deferred: true } });
+      expect(JSON.parse(await readFile(path, 'utf8'))).toEqual({
+        mcpServers: { docs: { command: process.execPath, args: [...entry.args] }, wiki: { transport: 'http', url: 'http://127.0.0.1:9/mcp', deferred: true } },
+      });
+    } finally {
+      await home.remove();
+    }
+  });
+
+  it('renders replies from the call arguments, its environment, its cwd and the client name', async () => {
+    const home = await createTestHome('fake-mcp-replies');
+    try {
+      const structured = { rows: [{ id: 1 }], total: 1 };
+      const entry = fakeMcpServer('replies', {
+        tools: [
+          { name: 'echo', reply: { text: { argument: 'text' } } },
+          { name: 'read_env', reply: { text: { envNamedBy: 'name' } } },
+          { name: 'get_cwd', reply: { text: { cwd: true } } },
+          { name: 'whoami', reply: { text: { clientName: true } } },
+          { name: 'boom', reply: { text: 'boom!', isError: true } },
+          { name: 'structured', reply: { structuredContent: structured, meta: { 'example.com/trace': 'abc123' } } },
+        ],
+      });
+      const client = await connectStdio(entry, { cwd: home.workspace, env: { ...testEnv(), EXAMPLE_VALUE: 'from-env' } });
+      try {
+        const call = (name: string, args: Record<string, unknown> = {}) => client.callTool({ name, arguments: args });
+        expect(await call('echo', { text: 'hello' })).toEqual({ content: [{ type: 'text', text: 'hello' }] });
+        expect(await call('read_env', { name: 'EXAMPLE_VALUE' })).toEqual({ content: [{ type: 'text', text: 'from-env' }] });
+        expect(await call('read_env', { name: 'EXAMPLE_MISSING' })).toEqual({ content: [{ type: 'text', text: '' }] });
+        expect(await call('whoami')).toEqual({ content: [{ type: 'text', text: 'testkit-test' }] });
+        expect(await call('boom')).toEqual({ content: [{ type: 'text', text: 'boom!' }], isError: true });
+        expect(await call('structured')).toEqual({ content: [], structuredContent: structured, _meta: { 'example.com/trace': 'abc123' } });
+        const cwd = await call('get_cwd');
+        expect(cwd.content).toEqual([{ type: 'text', text: expect.any(String) }]);
+        expect(realpathSync((cwd.content as Array<{ text: string }>)[0]!.text)).toBe(realpathSync(home.workspace));
+      } finally {
+        await client.close();
+      }
+    } finally {
+      await home.remove();
+    }
+  });
+
+  it('logs where it started, then fails or exits on cue', async () => {
+    const home = await createTestHome('fake-mcp-lifecycle');
+    try {
+      const startLog = join(home.root, 'mcp-starts.jsonl');
+      const failing = new StdioClientTransport({ ...stdioParams(fakeMcpServer('broken', { tools: [], startLog, exitBeforeConnect: { code: 2, stderr: 'fatal: missing API token' } })), stderr: 'pipe' });
+      const stderr = failing.stderr === null ? Promise.resolve('') : text(failing.stderr as Readable);
+      await expect(new Client({ name: 'testkit-test', version: '0.0.0' }).connect(failing)).rejects.toThrow();
+      expect(await stderr).toContain('fatal: missing API token');
+
+      const replying = await connectStdio(fakeMcpServer('replying', { tools: [{ name: 'exit_after_reply', reply: 'bye', exitAfterReply: { code: 0 } }] }));
+      const repliedThenClosed = closed(replying);
+      expect(await replying.callTool({ name: 'exit_after_reply', arguments: {} })).toEqual({ content: [{ type: 'text', text: 'bye' }] });
+      await repliedThenClosed;
+
+      const exitSignal = join(home.root, 'exit');
+      const crashing = await connectStdio(fakeMcpServer('crashing', { tools: [{ name: 'ping' }], exitAfterConnect: { whenFile: exitSignal } }));
+      const crashed = closed(crashing);
+      expect(await crashing.callTool({ name: 'ping', arguments: {} })).toEqual({ content: [{ type: 'text', text: 'ping done' }] });
+      await writeFile(exitSignal, '');
+      await crashed;
+
+      expect((await readMcpStarts(startLog)).map((start) => start.server)).toEqual(['broken']);
+      expect(realpathSync((await readMcpStarts(startLog))[0]!.cwd)).toBe(realpathSync(process.cwd()));
+    } finally {
+      await home.remove();
+    }
+  });
+
+  it('can leave tools/list unanswered so the client times out', async () => {
+    const client = await connectStdio(fakeMcpServer('hanging', { tools: [{ name: 'ping' }], hangListTools: true }));
+    try {
+      await expect(client.listTools(undefined, { timeout: 200 })).rejects.toThrow(/timed out/i);
+      expect(await client.callTool({ name: 'ping', arguments: {} })).toEqual({ content: [{ type: 'text', text: 'ping done' }] });
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('serves every streamable HTTP client its own session and announces tool changes to each', async () => {
+    const server = await startFakeMcpHttpServer({ tools: [{ name: 'echo', reply: { text: { argument: 'text' } } }] });
+    const clients = [await connectHttp(server.url), await connectHttp(server.url)];
+    try {
+      const announced = clients.map(() => 0);
+      clients.forEach((client, index) => {
+        client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+          announced[index] = (announced[index] ?? 0) + 1;
+        });
+      });
+      expect(await clients[1]!.callTool({ name: 'echo', arguments: { text: 'second session' } })).toEqual({ content: [{ type: 'text', text: 'second session' }] });
+
+      server.addTool({ name: 'added', description: 'Initial description' });
+      await until('both clients hear about the added tool', () => announced.every((count) => count === 1));
+      const listed = server.answered.filter((request) => request.rpcMethods.includes('tools/list')).length;
+      expect((await clients[0]!.listTools()).tools.map((tool) => tool.name)).toEqual(['echo', 'added']);
+      expect(server.answered.filter((request) => request.rpcMethods.includes('tools/list'))).toHaveLength(listed + 1);
+      expect(server.answered.every((request) => server.requests.includes(request))).toBe(true);
+      server.updateTool('added', { description: 'Updated description' });
+      await until('both clients hear about the updated tool', () => announced.every((count) => count === 2));
+      expect((await clients[0]!.listTools()).tools.find((tool) => tool.name === 'added')?.description).toBe('Updated description');
+      server.removeTool('added');
+      await until('both clients hear about the removed tool', () => announced.every((count) => count === 3));
+      expect((await clients[1]!.listTools()).tools.map((tool) => tool.name)).toEqual(['echo']);
+      expect(server.requests.filter((request) => request.rpcMethods.includes('initialize'))).toHaveLength(2);
+    } finally {
+      await Promise.all(clients.map((client) => client.close()));
+      await server.close();
+    }
+  });
+
+  it('drops every MCP session on disconnect, so a client has to initialize again', async () => {
+    const server = await startFakeMcpHttpServer({ tools: [{ name: 'ping' }] });
+    const clients: Client[] = [];
+    try {
+      clients.push(await connectHttp(server.url));
+      await server.disconnect();
+      await expect(clients[0]!.listTools()).rejects.toMatchObject({ code: 404 });
+      clients.push(await connectHttp(server.url));
+      expect((await clients[1]!.listTools()).tools.map((tool) => tool.name)).toEqual(['ping']);
+      expect(server.requests.filter((request) => request.rpcMethods.includes('initialize'))).toHaveLength(2);
+    } finally {
+      await Promise.all(clients.map((client) => client.close()));
+      await server.close();
+    }
+  });
+
+  it('turns away requests without the bearer token and lets the test answer a request itself', async () => {
+    let failures = 1;
+    const server = await startFakeMcpHttpServer({
+      tools: [{ name: 'ping' }],
+      bearerToken: 'good-token',
+      intercept: () => (failures-- > 0 ? { status: 503, text: 'Temporarily unavailable' } : undefined),
+    });
+    try {
+      await expect(connectHttp(server.url, 'good-token')).rejects.toMatchObject({ code: 503 });
+      await expect(connectHttp(server.url)).rejects.toMatchObject({ code: 401 });
+      const client = await connectHttp(server.url, 'good-token');
+      try {
+        expect(await client.callTool({ name: 'ping', arguments: {} })).toEqual({ content: [{ type: 'text', text: 'ping done' }] });
+      } finally {
+        await client.close();
+      }
+      expect(server.requests[0]).toMatchObject({ method: 'POST', path: '/mcp', rpcMethods: ['initialize'] });
+    } finally {
+      await server.close();
+    }
+  });
+});
+
+function stdioParams(entry: McpServerEntry): { command: string; args: string[] } {
+  return { command: entry.command, args: [...entry.args] };
+}
+
+async function connectStdio(entry: McpServerEntry, options: { cwd?: string; env?: Record<string, string> } = {}): Promise<Client> {
+  const client = new Client({ name: 'testkit-test', version: '0.0.0' });
+  await client.connect(new StdioClientTransport({ ...stdioParams(entry), ...options }));
+  return client;
+}
+
+async function connectHttp(url: string, bearerToken?: string): Promise<Client> {
+  const client = new Client({ name: 'testkit-test', version: '0.0.0' });
+  const headers = bearerToken === undefined ? undefined : { authorization: `Bearer ${bearerToken}` };
+  await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers } }));
+  return client;
+}
+
+function closed(client: Client): Promise<void> {
+  return new Promise((resolve) => {
+    client.onclose = resolve;
+  });
+}
+
 function get(url: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const request = httpRequest(url, (response) => {
@@ -318,3 +957,62 @@ function get(url: string): Promise<string> {
     request.end();
   });
 }
+
+describe('expectGolden', () => {
+  const options = { kind: 'probe', refreshCommand: 'pnpm qa:refresh probe' };
+
+  it('lists every changed field with its JSON pointer and the refresh command', async () => {
+    const home = await createTestHome('testkit-golden');
+    try {
+      const path = join(home.root, 'golden.json');
+      await writeFile(path, stableJson({ a: 1, list: [1, 2], nested: { 'x/y': 'old', gone: true } }));
+      await expect(expectGolden(path, { a: 1, list: [1, 3, 4], nested: { 'x/y': 'new', added: 1 } }, options)).rejects.toThrow(
+        [
+          'differs from the committed golden in 5 place(s):',
+          '- /list/1: expected 2, received 3',
+          '- /list/2: expected <absent>, received 4',
+          '- /nested/added: expected <absent>, received 1',
+          '- /nested/gone: expected true, received <absent>',
+          '- /nested/x~1y: expected "old", received "new"',
+          'To accept the change intentionally: pnpm qa:refresh probe',
+        ].join('\n'),
+      );
+    } finally {
+      await home.remove();
+    }
+  });
+
+  it('accepts a checkout with CRLF line endings and reports missing goldens', async () => {
+    const home = await createTestHome('testkit-golden');
+    try {
+      const path = join(home.root, 'golden.json');
+      await writeFile(path, stableJson({ b: [1], a: 'x' }).replaceAll('\n', '\r\n'));
+      await expect(expectGolden(path, { a: 'x', b: [1] }, options)).resolves.toBeUndefined();
+      await expect(expectGolden(join(home.root, 'missing.json'), {}, options)).rejects.toThrow(/Missing golden .*pnpm qa:refresh probe/);
+    } finally {
+      await home.remove();
+    }
+  });
+
+  it('writes only when the matching refresh is requested and never in CI', async () => {
+    const home = await createTestHome('testkit-golden');
+    const restore = isolateProcessEnv({ set: { [REFRESH_ENV]: 'probe', CI: undefined } });
+    try {
+      const path = join(home.root, 'nested', 'golden.json');
+      await expectGolden(path, { z: 1, a: 2 }, options);
+      await expect(readFile(path, 'utf8')).resolves.toBe('{\n  "a": 2,\n  "z": 1\n}\n');
+      process.env['CI'] = 'true';
+      await expect(expectGolden(path, { z: 3 }, options)).rejects.toThrow(/CI only verifies committed goldens/);
+      process.env[REFRESH_ENV] = 'other';
+      await expect(expectGolden(path, { z: 1, a: 2 }, options)).resolves.toBeUndefined();
+    } finally {
+      restore();
+      await home.remove();
+    }
+  });
+
+  it('reports structural differences only', () => {
+    expect(jsonDifferences({ a: [1, { b: 2 }] }, { a: [1, { b: 2 }] })).toEqual([]);
+    expect(jsonDifferences([1], { 0: 1 })).toEqual([{ pointer: '', expected: [1], actual: { 0: 1 } }]);
+  });
+});

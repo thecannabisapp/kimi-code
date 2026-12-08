@@ -4,28 +4,31 @@ import { browserReferenceAnchor, useComposerBrowserReferenceHost } from '../comp
 import BrowserReferenceDetails from '../composer/BrowserReferenceDetails.vue';
 import { useBrowserReferenceDetails } from '../composer/browserReferenceDetails';
 import { composerSnapshotFromMetadata, rebindComposerSnapshotMedia } from '@moonshot-ai/app-client/lib';
-import { computed, inject, nextTick, onMounted, onUnmounted, provide, reactive, ref, watch } from 'vue';
+import { computed, inject, nextTick, onMounted, onUnmounted, provide, reactive, ref, watch, watchSyncEffect, type Component } from 'vue';
 import { useI18n } from 'vue-i18n';
 import type { ChatTurn, ApprovalBlock, OpenMediaRequest, ToolMedia, QueuedPromptView, TurnAttachment, UIQuestion } from '@moonshot-ai/app-core/client/types';
-import type { AppSessionRatingResponse } from '@moonshot-ai/app-core/api';
+import type { AppSessionRatingResponse, AppSessionWorktree } from '@moonshot-ai/app-core/api';
 import { collectTurnImages, formatProviderErrorMessage, turnAttachmentToMedia } from '@moonshot-ai/app-core/client';
 import ToolCall from './ToolCall.vue';
 import { BrowserToolContextKey } from './tool-calls/browserToolContext';
 import { browserToolContexts } from './tool-calls/browserToolPresentation';
 import { CronToolContextKey, cronToolContexts } from './tool-calls/cronToolContext';
-import HistoryWindow from './HistoryWindow.vue';
+import BlockList from './BlockList.vue';
+import TranscriptList from './TranscriptList.vue';
 import { settledSteerTurnIdsFor, syncSettledSteerTurnIds } from './steerContinuationState';
-import { HistoryAllKey } from '@moonshot-ai/app-core/contracts';
+import { PinScrollKey, TranscriptScrollKey } from '@moonshot-ai/app-core/contracts';
 import ActivityRun from './ActivityRun.vue';
+import CreateProgressBlock from '../worktree/CreateProgressBlock.vue';
 import TurnFold from './TurnFold.vue';
 import RequestDebugRow from './RequestDebugRow.vue';
 import TurnFilesSummary from './TurnFilesSummary.vue';
 import BrowserSources from './tool-calls/browser/BrowserSources.vue';
 import NotificationCard from './NotificationCard.vue';
 import { createHistoryImageCache, HistoryImageCacheKey, Markdown, tableSelectionContextText } from '@moonshot-ai/app-markdown';
-import { FetchTurnFileChangesKey, LatestNotifyToolCallIdKey, NotifyUserEnabledKey, PinScrollKey, SelectionContextMenuKey, SessionRatingKey } from '@moonshot-ai/app-client/contracts';
+import { FetchTurnFileChangesKey, LatestNotifyToolCallIdKey, NotifyUserEnabledKey, SelectionContextMenuKey, SessionRatingKey } from '@moonshot-ai/app-client/contracts';
 import { useKimiWebClient } from '@moonshot-ai/app-client/client';
 import { useTurnFileStats } from './useTurnFileStats';
+import { editedFileCount } from '../lib/fileStaleness';
 import type { TurnFileChange } from '@moonshot-ai/app-core/client/types';
 import ThinkingBlock from './ThinkingBlock.vue';
 import SessionRatingRow from './SessionRatingRow.vue';
@@ -40,10 +43,10 @@ import MediaRail from './MediaRail.vue';
 import WorkingIndicator from './WorkingIndicator.vue';
 import SelectionActionBubble from './SelectionActionBubble.vue';
 import TableSelectionContextMenu from './TableSelectionContextMenu.vue';
-import { Icon, Spinner, Button, Tooltip } from '@moonshot-ai/app-ui';
+import { Icon, IconButton, Spinner, Button, Tooltip } from '@moonshot-ai/app-ui';
 import { useActivityRunFolding, useConfirmDialog, useIsMobile, useTurnFolding } from '@moonshot-ai/app-client/composables';
 import { panelApiKey } from '@moonshot-ai/app-client/panel';
-import { copyTextToClipboard, formatMessageTime } from '@moonshot-ai/app-core/lib';
+import { copyTextToClipboard, formatMessageTime, formatTokens, sessionWorktreeHoldsPrompts } from '@moonshot-ai/app-core/lib';
 import { editRefillAttachments } from '@moonshot-ai/app-client/lib';
 import { SELECTION_QUOTE_ENABLED, isContextClick, selectionHitByPointer, selectionOwnedByRoot, selectionQuoteAnchor, type SelectionActionPayload, type SelectionQuoteAnchor } from '@moonshot-ai/app-client/lib';
 import { parseAttachmentLinks, serializeMention, stripAttachmentLinks } from '@moonshot-ai/app-composer/model';
@@ -52,7 +55,6 @@ import { canUndoSkillActivation, canUndoSkillActivations, skillActivationEditTex
 import { ComposerText, copyComposerSnapshot, copyTextWithFlavor } from '@moonshot-ai/app-composer/transcript';
 import {
   activityRunTailIndex as getActivityRunTailIndex,
-  formatTokens,
   canCopyUserTurn,
   estimateUserTurnHeight,
   isoMs,
@@ -69,8 +71,9 @@ import {
   turnToMarkdown,
   turnVisibleFinalText,
   userTurnDisplayText,
-} from '@moonshot-ai/app-components';
-import type { AssistantFold, AssistantRenderBlock } from '@moonshot-ai/app-components';
+  type AssistantFold,
+  type AssistantRenderBlock,
+} from '../chatTurnRendering';
 
 const { t } = useI18n();
 const mediaLabels = computed(() => ({
@@ -112,6 +115,7 @@ const props = withDefaults(
     forkEnabled?: boolean;
     forkPending?: boolean;
     cwd?: string;
+    worktree?: AppSessionWorktree | null;
     turnFilesInteractive?: boolean;
     approvals?: { approvalId: string; block: ApprovalBlock; agentName?: string; toolCallId?: string }[];
     questions?: UIQuestion[];
@@ -139,6 +143,7 @@ const props = withDefaults(
   {
     approvals: () => [],
     questions: () => [],
+    worktree: null,
     turnFilesInteractive: true,
     turnActive: false,
     working: false,
@@ -162,6 +167,19 @@ const props = withDefaults(
     turnRetry: null,
   },
 );
+
+const worktreeAnchorTurnId = computed<string | null>(() => {
+  if (props.worktree === null || props.hasMoreMessages) return null;
+  return props.turns.find((turn) => turn.role === 'user')?.id ?? null;
+});
+const worktreeHoldsPrompts = computed(() =>
+  sessionWorktreeHoldsPrompts({ worktree: props.worktree ?? undefined }),
+);
+
+defineSlots<{
+  'assistant-reply-actions'?: (props: { turn: ChatTurn | undefined }) => unknown;
+  'assistant-reply-status'?: (props: { turn: ChatTurn | undefined }) => unknown;
+}>();
 
 const topSentinelRef = ref<HTMLElement | null>(null);
 let topSentinelObserver: IntersectionObserver | null = null;
@@ -266,13 +284,30 @@ function forkAssistantRun(turn: ChatTurn): void {
   emit('forkTurn', { turnIndex: turn.forkTurnIndex });
 }
 
+const liveTurnKeys = new Set<string>();
+function liveTurnKey(turnId: number): string {
+  return `${props.sessionId ?? ''}:${turnId}`;
+}
+watchSyncEffect(() => {
+  for (const group of assistantTurnGroups.value.values()) {
+    const turnId = group[0]!.daemonTurnId;
+    if (turnId !== undefined && !groupSettled(group)) liveTurnKeys.add(liveTurnKey(turnId));
+  }
+});
+
 const turnFileChangesById = computed(() => {
-  const map = new Map<string, { changes: TurnFileChange[]; daemonTurnId: number }>();
+  const map = new Map<string, { changes: TurnFileChange[]; daemonTurnId: number; expected?: number }>();
   if (props.inspector) return map;
   for (const group of assistantTurnGroups.value.values()) {
     const turnId = group[0]!.daemonTurnId;
     if (turnId === undefined || !groupSettled(group)) continue;
     const fetched = fetchedFileStats.value.get(turnId);
+    if (fetched === 'pending') {
+      if (!liveTurnKeys.has(liveTurnKey(turnId))) continue;
+      const expected = editedFileCount(group, props.cwd);
+      if (expected > 0) map.set(group[group.length - 1]!.id, { changes: [], daemonTurnId: turnId, expected });
+      continue;
+    }
     if (!Array.isArray(fetched) || fetched.length === 0) continue;
     map.set(group[group.length - 1]!.id, {
       changes: fetched.map((change) => ({
@@ -356,7 +391,8 @@ watch(
 onUnmounted(() => {
   if (sessionLoadingTimer) clearTimeout(sessionLoadingTimer);
 });
-const showMascot = computed(() => showWorking.value || props.turns.length > 0);
+const isCompacting = computed(() => props.compaction?.status === 'running');
+const showMascot = computed(() => showWorking.value || isCompacting.value || props.turns.length > 0);
 
 const localSettledSteerTurnIds = reactive(new Set<string>());
 
@@ -460,7 +496,9 @@ const turnErrorDisplayMessage = computed(() => {
 provide(BrowserToolContextKey, computed(() => browserToolContexts(props.turns)));
 provide(CronToolContextKey, computed(() => cronToolContexts(props.turns)));
 provide(LatestNotifyToolCallIdKey, computed(() => latestNotifyToolCallId(props.turns)));
-const notifyUserEnabled = computed(() => client.experimentalFlags.value['notify_user'] === true);
+const notifyUserEnabled = computed(
+  () => client.experimentalFlags.value['notify_user'] === true,
+);
 provide(NotifyUserEnabledKey, notifyUserEnabled);
 
 const emit = defineEmits<{
@@ -775,7 +813,9 @@ function onQueueDragEnd(): void {
 }
 
 const undoableTurnIds = computed(() => {
-  const afterCompaction = props.turns.slice(props.turns.findLastIndex((turn) => turn.role === 'compaction') + 1);
+  const afterCompaction = props.turns.slice(
+    props.turns.findLastIndex((turn) => turn.role === 'compaction' && turn.compaction?.error === undefined) + 1,
+  );
   return new Set(afterCompaction.flatMap((turn) => (turn.undoTurnId === undefined ? [] : [turn.id])));
 });
 
@@ -803,20 +843,50 @@ function canEditTurn(turn: ChatTurn): boolean {
   );
 }
 
-function compactionDividerLabel(turn: ChatTurn): string {
+function canOpenCompactionSummary(turn: ChatTurn): boolean {
+  return Boolean(turn.text && panelApi?.openCompaction !== undefined);
+}
+
+function isCompactionSummaryOpen(turn: ChatTurn): boolean {
+  return canOpenCompactionSummary(turn) && panelApi?.isCompactionOpen?.(turn.id) === true;
+}
+
+function compactionBaseLabel(turn: ChatTurn): string {
+  return turn.compaction?.trigger === 'auto'
+    ? t('conversation.compactedAuto')
+    : t('conversation.compactedPlain');
+}
+
+function compactionFailedTitle(turn: ChatTurn): string {
+  return turn.compaction?.trigger === 'auto'
+    ? t('conversation.compactionFailedAuto')
+    : t('conversation.compactionFailed');
+}
+
+function compactionFailureDetail(turn: ChatTurn): string {
+  const error = turn.compaction?.error;
+  if (!error) return '';
+  const meta = [error.code];
+  if (error.statusCode !== undefined) meta.push(`HTTP ${error.statusCode}`);
+  if (error.requestId !== undefined && error.requestId.length > 0) meta.push(error.requestId);
+  return `${formatProviderErrorMessage(error.message)}\n${meta.join(' · ')}`;
+}
+
+function compactionTokenDelta(turn: ChatTurn): string {
   const c = turn.compaction;
-  const base =
-    c?.trigger === 'auto' ? t('conversation.compactedAuto') : t('conversation.compactedPlain');
-  if (typeof c?.tokensBefore === 'number' && typeof c?.tokensAfter === 'number') {
-    return (
-      base +
-      t('conversation.compactedTokens', {
-        before: formatTokens(c.tokensBefore),
-        after: formatTokens(c.tokensAfter),
-      })
-    );
-  }
-  return base;
+  if (typeof c?.tokensBefore !== 'number' || typeof c?.tokensAfter !== 'number') return '';
+  return t('conversation.compactedTokens', {
+    before: formatTokens(c.tokensBefore),
+    after: formatTokens(c.tokensAfter),
+  });
+}
+
+function compactionSavedLabel(turn: ChatTurn): string {
+  const c = turn.compaction;
+  if (typeof c?.tokensBefore !== 'number' || typeof c?.tokensAfter !== 'number') return '';
+  const saved = c.tokensBefore - c.tokensAfter;
+  if (saved <= 0) return '';
+  return `-${formatTokens(saved)}`;
 }
 
 const copiedTurn = ref<string | null>(null);
@@ -943,13 +1013,22 @@ function stableAssistantRun(index: number): ChatTurn[] {
   return run;
 }
 
-function assistantRunFinalText(index: number): string {
-  const run = assistantRunEndingAt(index);
-  for (let i = run.length - 1; i >= 0; i -= 1) {
-    const text = turnVisibleFinalText(run[i]!);
-    if (text) return text;
+function assistantRunFinal(index: number): { turn: ChatTurn; text: string } | undefined {
+  for (let position = index; position >= 0; position -= 1) {
+    const turn = props.turns[position];
+    if (turn?.role !== 'assistant') break;
+    const text = turnVisibleFinalText(turn);
+    if (text) return { turn, text };
   }
-  return '';
+}
+
+function assistantRunFinalText(index: number): string {
+  return assistantRunFinal(index)?.text ?? '';
+}
+
+function assistantRunFinalTurn(index: number): ChatTurn | undefined {
+  const last = assistantRunFinal(index);
+  return last?.text.trim() ? last.turn : undefined;
 }
 
 function assistantRunHasOutput(index: number): boolean {
@@ -984,9 +1063,43 @@ function copyFinalSummary(onCopied?: (ok: boolean) => void): void {
   });
 }
 
-provide(HistoryAllKey, computed(() => props.renderAllHistory));
 if (props.windowHistory) provide(HistoryImageCacheKey, createHistoryImageCache());
 const historyState = props.historyState ?? new Map<string, unknown>();
+const transcriptHost = inject(TranscriptScrollKey, null);
+const transcriptList = props.windowHistory && transcriptHost !== null;
+const transcriptAuxRefs = new Map<string, (el: unknown) => void>();
+function transcriptAux(id: string): (el: unknown) => void {
+  let bind = transcriptAuxRefs.get(id);
+  if (!bind) {
+    bind = (el: unknown) => {
+      const node = el && typeof el === 'object' && '$el' in el ? el.$el : el;
+      transcriptHost?.observeAux('tail', node instanceof HTMLElement ? node : null, id);
+    };
+    transcriptAuxRefs.set(id, bind);
+  }
+  return bind;
+}
+if (transcriptList) watch(topSentinelRef, transcriptAux('sentinel'), { flush: 'sync' });
+function historyTurnKey(turn: ChatTurn): string {
+  return turn.id;
+}
+function historyTurnKind(turn: ChatTurn): string {
+  return turn.role;
+}
+function historyTurnEstimate(turn: ChatTurn): number {
+  return estimateTurnHeight(turn) + (turn.role === 'assistant' ? 10 : 16);
+}
+const historyList = computed<{ is: Component; key: string; props: Record<string, unknown> }>(() => transcriptList
+  ? {
+      is: TranscriptList,
+      key: `v2:${props.sessionId ?? 'empty'}`,
+      props: { scope: props.sessionId ?? 'empty', state: historyState, items: props.turns, itemKey: historyTurnKey, estimate: historyTurnEstimate, kind: historyTurnKind, renderAll: props.renderAllHistory },
+    }
+  : {
+      is: BlockList,
+      key: `blocks:${props.sessionId ?? 'empty'}`,
+      props: { items: props.turns, itemKey: historyTurnKey },
+    });
 const historyRef = ref<{ reveal: (key: string) => Promise<HTMLElement | null>; release: () => void } | null>(null);
 async function revealTurn(id: string): Promise<HTMLElement | null> {
   return await historyRef.value?.reveal(id) ?? null;
@@ -1271,9 +1384,9 @@ function streamingTailIndex(turn: ChatTurn): number | null {
 </script>
 
 <template>
-  <div class="chat" :class="{ 'chat-unwindowed': !windowHistory }" ref="chatRootRef" tabindex="-1" @mouseup="onChatMouseup" @keyup="onChatKeyup" @pointerdown="onChatPointerdown" @contextmenu="onChatContextMenu">
+  <div class="chat" :class="{ 'chat-unwindowed': !windowHistory }" :data-first-kind="turns[0]?.role" ref="chatRootRef" tabindex="-1" @mouseup="onChatMouseup" @keyup="onChatKeyup" @pointerdown="onChatPointerdown" @contextmenu="onChatContextMenu">
     <BrowserReferenceDetails :state="browserDetails.state.value" @resolve="browserDetails.finish" />
-    <div v-if="sessionLoadingVisible" class="chat-loading">
+    <div v-if="sessionLoadingVisible" :ref="transcriptAux('loading')" class="chat-loading">
       <Spinner size="sm" />
       <span class="chat-loading-text">{{ t('conversation.loading') }}</span>
     </div>
@@ -1285,22 +1398,24 @@ function streamingTailIndex(turn: ChatTurn): number | null {
       class="top-sentinel"
       :class="{ 'top-sentinel-loading': loadingMore }"
     >
-      <button
+      <Button
         v-if="!loadingMore"
-        type="button"
         class="top-sentinel-btn"
+        variant="secondary"
+        size="xs"
         @click="emit('loadOlderMessages', { manual: true })"
       >
         {{ t('conversation.loadOlder') }}
-      </button>
+      </Button>
       <span v-else class="top-sentinel-text">
         <Spinner size="sm" />
         {{ t('conversation.loadingOlder') }}
       </span>
     </div>
 
-    <HistoryWindow ref="historyRef" :key="`${windowHistory}:${sessionId ?? 'empty'}`" :scope="sessionId ?? 'empty'" :state="historyState" :items="turns" :item-key="turn => turn.id" :enabled="windowHistory" :tail="4" :overscan="3" :estimate="estimateTurnHeight" :gap="(turn, index) => index === 0 && !hasMoreMessages && !loadingMore ? 0 : turn.role === 'assistant' ? 10 : 16">
-      <template #default="{ item: turn, index: ti }">
+    <component :is="historyList.is" ref="historyRef" :key="historyList.key" v-bind="historyList.props">
+      <template #default="{ item: turn, index: ti }: { item: ChatTurn; index: number }">
+      <div class="chat-row" :data-row-kind="turn.role" :data-row-key="windowHistory ? undefined : turn.id">
       <template v-if="turn.role === 'user'">
         <div class="u-turn">
           <div class="u-bub turn-anchor" :class="{ undoing: undoingTurnId === turn.id }" :data-turn-id="turn.id">
@@ -1389,31 +1504,36 @@ function streamingTailIndex(turn: ChatTurn): number | null {
               </span>
             </Tooltip>
             <Tooltip :text="t('filePreview.copy')">
-            <button
+            <IconButton
               v-if="canCopyUserTurn(turn)"
-              type="button"
               class="u-copy"
-              :aria-label="t('filePreview.copy')"
+              size="xs"
+              :label="t('filePreview.copy')"
               @click.stop="copyUserMessage(turn)"
             >
               <Icon v-if="copiedTurn !== turn.id" name="copy" size="sm" />
               <Icon v-else name="check" size="sm" />
-            </button>
+            </IconButton>
             </Tooltip>
             <div v-if="canEditTurn(turn)" class="u-edit-wrap" :class="{ undoing: undoingTurnId === turn.id }">
               <Tooltip :text="t('conversation.undoTooltip')">
-              <button
-                type="button"
+              <IconButton
                 class="u-edit"
-                :aria-label="t('conversation.undoTooltip')"
+                size="xs"
+                :label="t('conversation.undoTooltip')"
                 @click="onUndo(turn)"
               >
                 <Icon name="undo" size="sm" />
-              </button>
+              </IconButton>
               </Tooltip>
             </div>
             <MessageTime v-if="turn.createdAt" :time="turn.createdAt" />
           </div>
+          <CreateProgressBlock
+            v-if="worktree && turn.id === worktreeAnchorTurnId"
+            :worktree="worktree"
+            :session-id="sessionId"
+          />
         </div>
       </template>
 
@@ -1422,19 +1542,47 @@ function streamingTailIndex(turn: ChatTurn): number | null {
            compaction lookup: where the API is blanked (an embedded subagent
            transcript, whose turns the root lookup cannot resolve) the label
            stays a plain inert divider. -->
-      <div v-else-if="turn.role === 'compaction'" class="compact-divider turn-anchor" :class="{ 'compact-divider-windowed': windowHistory }" :data-turn-id="turn.id" role="separator">
-        <span class="cd-line" aria-hidden="true" />
-        <button
-          v-if="turn.text && panelApi?.openCompaction !== undefined"
-          type="button"
-          class="cd-label cd-btn"
-          @click="panelApi?.openCompaction?.({ turnId: turn.id })"
+      <div
+        v-else-if="turn.role === 'compaction' && turn.compaction?.error"
+        class="compact-divider compact-divider--failed turn-anchor"
+        :data-turn-id="turn.id"
+        role="separator"
+      >
+        <span class="cd-card cd-failed" :title="compactionFailureDetail(turn)">
+          <span class="cd-chip" aria-hidden="true">
+            <Icon name="collapse" size="sm" />
+          </span>
+          <span class="cd-title">{{ compactionFailedTitle(turn) }}</span>
+          <span class="cd-reason">{{ formatProviderErrorMessage(turn.compaction.error.message) }}</span>
+        </span>
+      </div>
+      <div
+        v-else-if="turn.role === 'compaction'"
+        class="compact-divider compact-divider--compacted turn-anchor"
+        :data-turn-id="turn.id"
+        role="separator"
+      >
+        <component
+          :is="canOpenCompactionSummary(turn) ? 'button' : 'span'"
+          v-bind="canOpenCompactionSummary(turn) ? { type: 'button', 'aria-expanded': isCompactionSummaryOpen(turn) } : {}"
+          class="cd-card"
+          :class="{ 'cd-btn': canOpenCompactionSummary(turn), 'cd-open': isCompactionSummaryOpen(turn) }"
+          @click="canOpenCompactionSummary(turn) ? panelApi?.openCompaction?.({ turnId: turn.id }) : undefined"
         >
-          <span>{{ compactionDividerLabel(turn) }}</span>
-          <span class="cd-view">{{ t('conversation.viewSummary') }}</span>
-        </button>
-        <span v-else class="cd-label">{{ compactionDividerLabel(turn) }}</span>
-        <span class="cd-line" aria-hidden="true" />
+          <span class="cd-chip" aria-hidden="true">
+            <Icon name="collapse" size="sm" />
+          </span>
+          <span class="cd-body">
+            <span class="cd-title">{{ compactionBaseLabel(turn) }}</span>
+            <span v-if="compactionTokenDelta(turn) || compactionSavedLabel(turn)" class="cd-metrics">
+              <span v-if="compactionTokenDelta(turn)" class="cd-tokens">{{ compactionTokenDelta(turn) }}</span>
+              <span v-if="compactionSavedLabel(turn)" class="cd-saved">{{ compactionSavedLabel(turn) }}</span>
+            </span>
+          </span>
+          <span v-if="canOpenCompactionSummary(turn)" class="cd-chevron" aria-hidden="true">
+            <Icon name="chevron-right" size="sm" />
+          </span>
+        </component>
       </div>
 
       <!-- Cron notice — a turn triggered by a scheduled reminder, rendered as
@@ -1449,6 +1597,7 @@ function streamingTailIndex(turn: ChatTurn): number | null {
       <div v-else class="a-msg turn-anchor" :data-turn-id="turn.id">
         <TurnFold
           v-if="!inspector && turnFolding && assistantFold(turn).folded.length > 0"
+          data-block-key="fold"
           :items="assistantFold(turn).folded"
           mobile
           :streaming-tail-index="streamingTailIndex(turn)"
@@ -1464,11 +1613,12 @@ function streamingTailIndex(turn: ChatTurn): number | null {
           @open-media="onOpenMedia"
           @detach="onDetach"
         />
-        <HistoryWindow :items="assistantVisibleBlocks(turn)" :item-key="renderBlockKey" :enabled="windowHistory" scope="visible-blocks"><template #default="{ item: blk, index: bi }">
-          <ThinkingBlock v-if="blk.kind === 'thinking'" :text="blk.thinking" mobile :streaming="isStreamingRenderBlock(turn, blk)" :started-at="blk.startedAt" :duration-ms="blk.durationMs" :instant-reveal="inspector" />
-          <div v-else-if="blk.kind === 'text' && blk.text" class="msg"><Markdown :text="blk.text" :streaming="isStreamingRenderBlock(turn, blk)" :state-key="renderBlockKey(blk, bi)" :open-file="panelApi?.openFile" :resolve-file-path="turnFilePathResolver(turn)" :resolve-image="turnImageResolver(turn)" /></div>
+        <BlockList :items="assistantVisibleBlocks(turn)" :item-key="renderBlockKey" :enabled="windowHistory" scope="visible-blocks"><template #default="{ item: blk, index: bi }">
+          <ThinkingBlock v-if="blk.kind === 'thinking'" :data-block-key="renderBlockKey(blk, bi)" :text="blk.thinking" mobile :streaming="isStreamingRenderBlock(turn, blk)" :started-at="blk.startedAt" :duration-ms="blk.durationMs" :instant-reveal="inspector" />
+          <div v-else-if="blk.kind === 'text' && blk.text" class="msg" :data-block-key="renderBlockKey(blk, bi)"><Markdown :text="blk.text" :streaming="isStreamingRenderBlock(turn, blk)" :state-key="renderBlockKey(blk, bi)" :open-file="panelApi?.openFile" :resolve-file-path="turnFilePathResolver(turn)" :resolve-image="turnImageResolver(turn)" /></div>
           <ActivityRun
             v-else-if="blk.kind === 'activity-run'"
+            :data-block-key="renderBlockKey(blk, bi)"
             :items="blk.items"
             mobile
             :live="isLiveActivityRun(turn, blk)"
@@ -1479,10 +1629,10 @@ function streamingTailIndex(turn: ChatTurn): number | null {
             @open-media="onOpenMedia"
             @detach="onDetach"
           />
-          <ToolCall v-else-if="blk.kind === 'tool'" :tool="blk.tool" mobile :resolve-file-path="turnFilePathResolver(turn)" :resolve-image="turnImageResolver(turn)" @open-media="onOpenMedia" @detach="onDetach" />
-          <NotificationCard v-else-if="blk.kind === 'notification'" :items="blk.items" />
+          <ToolCall v-else-if="blk.kind === 'tool'" :data-block-key="renderBlockKey(blk, bi)" :tool="blk.tool" mobile :resolve-file-path="turnFilePathResolver(turn)" :resolve-image="turnImageResolver(turn)" @open-media="onOpenMedia" @detach="onDetach" />
+          <NotificationCard v-else-if="blk.kind === 'notification'" :data-block-key="renderBlockKey(blk, bi)" :items="blk.items" />
           <template v-if="blk.kind === 'thinking' || blk.kind === 'text' || blk.kind === 'tool'"><RequestDebugRow v-for="(debug, di) in blk.debug ?? []" :key="di" :debug="debug" /></template>
-        </template></HistoryWindow>
+        </template></BlockList>
         <BrowserSources
           v-if="!inspector && turn.id !== streamingTurnId && isAssistantRunEnd(ti)"
           :turns="stableAssistantRun(ti)"
@@ -1491,14 +1641,16 @@ function streamingTailIndex(turn: ChatTurn): number | null {
              sub-agent detail view stays a pure trajectory, no diff card. -->
         <TurnFilesSummary
           v-if="!inspector && turnFileChangesById.get(turn.id)"
+          data-block-key="files"
           :changes="turnFileChangesById.get(turn.id)!.changes"
           :turn-id="turn.id"
           :daemon-turn-id="turnFileChangesById.get(turn.id)!.daemonTurnId"
+          :expected="turnFileChangesById.get(turn.id)!.expected"
           :session-id="turn.sessionId"
           :cwd="props.cwd"
           :interactive="turnFilesInteractive"
         />
-        <div v-if="!inspector && turn.id !== streamingTurnId && isAssistantRunEnd(ti) && (props.turns[ti + 1]?.steered !== true || forkEntryAvailable(turn)) && (assistantRunHasOutput(ti) || forkEntryAvailable(turn)) && (assistantRunFinalText(ti).trim().length > 0 || turnTimeLabel(turn) || forkEntryAvailable(turn))" class="a-msg-ft">
+        <div v-if="!inspector && turn.id !== streamingTurnId && isAssistantRunEnd(ti) && (props.turns[ti + 1]?.steered !== true || forkEntryAvailable(turn)) && (assistantRunHasOutput(ti) || forkEntryAvailable(turn)) && (assistantRunFinalText(ti).trim().length > 0 || turnTimeLabel(turn) || forkEntryAvailable(turn))" class="a-msg-ft" data-block-key="footer">
           <div class="a-msg-meta">
             <Tooltip :text="t('filePreview.copy')">
             <button
@@ -1521,7 +1673,11 @@ function streamingTailIndex(turn: ChatTurn): number | null {
               <Icon name="git-fork" size="sm" />
             </button>
             </Tooltip>
+            <div v-if="$slots['assistant-reply-actions']" class="a-reply-actions">
+              <slot name="assistant-reply-actions" :turn="assistantRunFinalTurn(ti)" />
+            </div>
             <span v-if="turnTimeLabel(turn)" class="a-time">{{ turnTimeLabel(turn) }}</span>
+            <slot v-if="$slots['assistant-reply-status']" name="assistant-reply-status" :turn="assistantRunFinalTurn(ti)" />
           </div>
           <Transition name="sr-fade">
             <SessionRatingRow
@@ -1546,13 +1702,14 @@ function streamingTailIndex(turn: ChatTurn): number | null {
         <span class="cd-label" role="status">{{ t('conversation.turnInterrupted') }}</span>
         <span class="cd-line" aria-hidden="true" />
       </div>
+      </div>
       </template>
-    </HistoryWindow>
+    </component>
 
     <!-- Model-request failure (e.g. provider 429 after retry exhaustion): the
          turn died and nothing resumes it on its own — a persistent card, since
          the transient error toast alone leaves a silently dead session. -->
-    <div v-if="turnFailed" class="turn-failed" role="alert">
+    <div v-if="turnFailed" :ref="transcriptAux('failed')" class="turn-failed" role="alert">
       <span class="tf-chip" aria-hidden="true"><Icon name="alert-triangle" size="sm" /></span>
       <div class="tf-main">
         <span class="tf-title">{{ turnFailedTitle }}</span>
@@ -1565,7 +1722,7 @@ function streamingTailIndex(turn: ChatTurn): number | null {
     </div>
 
     <Transition name="sr-fade">
-      <div v-if="ratingStandalone && ratingView" class="sr-tailrow">
+      <div v-if="ratingStandalone && ratingView" :ref="transcriptAux('rating')" class="sr-tailrow">
         <SessionRatingRow
           :key="ratingView.appearanceId"
           :view="ratingView"
@@ -1580,17 +1737,20 @@ function streamingTailIndex(turn: ChatTurn): number | null {
     <!-- Pending approvals are rendered in the bottom dock (ConversationPane),
          alongside questions, so both blocking prompts share one position. -->
 
-    <!-- Compaction in progress — body-sized activity notice -->
-    <ActivityNotice v-if="compaction" :label="t('conversation.compacting')" />
-
-    <div v-if="showMascot" class="sending-placeholder">
-      <WorkingIndicator :label="showWorking ? workingLabel : ''" :idle="!showWorking" />
+    <div v-if="showMascot" :ref="transcriptAux('working')" class="sending-placeholder">
+      <WorkingIndicator
+        :label="isCompacting ? t('conversation.compacting') : showWorking ? workingLabel : ''"
+        :idle="!showWorking && !isCompacting"
+        :static-label="isCompacting"
+      >
+        <ActivityNotice v-if="isCompacting" />
+      </WorkingIndicator>
     </div>
 
     <!-- Inline queue — pending user messages shown after the running turn.
          The head row steers into the running turn; click to edit, × to
          remove, drag the grip to reorder. -->
-    <div v-if="queued.length > 0" class="q-stack">
+    <div v-if="queued.length > 0" :ref="transcriptAux('queue')" class="q-stack">
       <div class="q-head">
         <span class="q-title">
           <Icon name="mail" size="sm" />
@@ -1609,7 +1769,7 @@ function streamingTailIndex(turn: ChatTurn): number | null {
         @dragover="onQueueDragOver(qi, $event)"
         @drop="onQueueDrop(qi, $event)"
       >
-        <Tooltip v-if="qi === 0 && item.kind !== 'compact'" :text="queueSteerLabel">
+        <Tooltip v-if="qi === 0 && item.kind !== 'compact' && !worktreeHoldsPrompts" :text="queueSteerLabel">
           <button
             type="button"
             class="q-send"
@@ -1638,19 +1798,20 @@ function streamingTailIndex(turn: ChatTurn): number | null {
               @activate="(att, img) => openRailMedia(att, img, queueClampId(item))"
             />
             <div class="q-clamp u-text-wrap" :class="{ 'is-clamped': isUserTextClamped(queueClampId(item)) }">
-              <button
-                type="button"
-                class="q-body"
-                :title="t('composer.editQueued')"
-                :ref="(el) => registerUserTextEl(queueClampId(item), el)"
-                @click="onQueueBodyTap(qi)"
-              >
-                <span v-if="item.text" class="u-text q-text"><ComposerText :text="item.text" :snapshot="queueSnapshot(item)" :interactive="false" :attachments="item.attachments" :media-labels="mediaLabels" :pasted-text-meta="pastedTextMeta" /></span>
-                <span v-else class="q-text q-text-placeholder">
-                  <Icon name="file" size="sm" />
-                  {{ t('composer.queuedAttachments', { n: item.attachments?.length ?? 0 }) }}
-                </span>
-              </button>
+              <Tooltip :text="t('composer.editQueued')">
+                <button
+                  type="button"
+                  class="q-body"
+                  :ref="(el) => registerUserTextEl(queueClampId(item), el)"
+                  @click="onQueueBodyTap(qi)"
+                >
+                  <span v-if="item.text" class="u-text q-text"><ComposerText :text="item.text" :snapshot="queueSnapshot(item)" :interactive="false" :attachments="item.attachments" :media-labels="mediaLabels" :pasted-text-meta="pastedTextMeta" /></span>
+                  <span v-else class="q-text q-text-placeholder">
+                    <Icon name="file" size="sm" />
+                    {{ t('composer.queuedAttachments', { n: item.attachments?.length ?? 0 }) }}
+                  </span>
+                </button>
+              </Tooltip>
               <button
                 v-if="clampableUserTurns.has(queueClampId(item))"
                 type="button"
@@ -1677,23 +1838,24 @@ function streamingTailIndex(turn: ChatTurn): number | null {
           </div>
           <!-- Touch-only explicit edit: on hover devices the body itself is
                tap-to-edit; on touch a stray tap must not dequeue the draft. -->
-          <button
-            type="button"
+          <IconButton
             class="q-edit"
-            :aria-label="t('composer.editQueued')"
+            size="xs"
+            :label="t('composer.editQueued')"
             @click.stop="onQueueEdit(qi)"
           >
             <Icon name="pencil" size="sm" />
-          </button>
+          </IconButton>
           <Tooltip :text="t('composer.remove')">
-          <button
-            type="button"
+          <IconButton
             class="q-rm"
-            :aria-label="t('composer.remove')"
+            size="xs"
+            tone="danger"
+            :label="t('composer.remove')"
             @click.stop="void client.unqueue(qi)"
           >
             <Icon name="close" size="sm" />
-          </button>
+          </IconButton>
           </Tooltip>
         </div>
       </div>
@@ -1746,10 +1908,10 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   justify-content: center;
   gap: 10px;
   padding: 24px 16px;
-  color: var(--faint);
+  color: var(--color-text-quaternary);
   text-align: center;
 }
-.chat-empty-text { font-size: var(--ui-font-size-sm); }
+.chat-empty-text { font-size: var(--text-sm); }
 
 .chat-loading {
   flex: 1;
@@ -1758,18 +1920,18 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   justify-content: center;
   gap: 8px;
   padding: 24px 16px;
-  color: var(--muted);
+  color: var(--color-text-faint);
 }
-.chat-loading-text { font-size: var(--ui-font-size-sm); }
+.chat-loading-text { font-size: var(--text-sm); }
 
 .chat {
   text-autospace: normal;
   --chat-turn-gap: 16px;
+  --chat-assistant-gap: 10px;
   --chat-block-gap: 10px;
   --chat-strip-gap: 12px;
   --chat-group-gap: 6px;
   --chat-strip-tight: 4px;
-  --chat-section-gap: 18px;
   display: flex;
   flex-direction: column;
   gap: 0;
@@ -1782,21 +1944,29 @@ function streamingTailIndex(turn: ChatTurn): number | null {
 .chat :deep(code) { text-autospace: no-autospace; }
 .chat .chat-empty { align-self: stretch; }
 
-.chat > .u-turn,
-.chat > .a-msg,
-.chat > .compact-divider,
-.chat > .cron-notice,
+.chat-row {
+  padding-top: var(--chat-turn-gap);
+}
+.chat-row[data-row-kind='assistant'] {
+  padding-top: var(--chat-assistant-gap);
+}
+.chat > .chat-row:first-child {
+  padding-top: 0;
+}
+.chat[data-first-kind] > :is(.block-list, .transcript-list) {
+  margin-top: calc(-1 * var(--chat-turn-gap));
+}
+.chat[data-first-kind='assistant'] > :is(.block-list, .transcript-list) {
+  margin-top: calc(-1 * var(--chat-assistant-gap));
+}
+.chat > .top-sentinel + :is(.block-list, .transcript-list) {
+  margin-top: 0;
+}
+
 .chat > .sending-placeholder,
 .chat > :deep(.activity-notice) {
   margin-top: var(--chat-turn-gap);
 }
-.chat > .a-msg {
-  margin-top: 10px;
-}
-.chat > .u-turn:first-child,
-.chat > .a-msg:first-child,
-.chat > .compact-divider:first-child,
-.chat > .cron-notice:first-child,
 .chat > .sending-placeholder:first-child,
 .chat > :deep(.activity-notice:first-child) {
   margin-top: 0;
@@ -1837,6 +2007,7 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   gap: 6px;
   max-width: 78%;
   margin-top: 6px;
+  user-select: none;
 }
 .u-steer-receipt {
   display: inline-flex;
@@ -1884,37 +2055,15 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   mask-image: linear-gradient(to bottom, black calc(100% - 5lh), transparent calc(100% - 1lh));
   -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 5lh), transparent calc(100% - 1lh));
 }
-.u-text-wrap.is-clamped > .q-body {
+.u-text-wrap.is-clamped > .ui-tip > .q-body {
   max-height: calc(3 * 1lh);
   overflow: hidden;
   mask-image: linear-gradient(to bottom, black calc(100% - 1.2lh), transparent calc(100% - 0.2lh));
   -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 1.2lh), transparent calc(100% - 0.2lh));
 }
 .u-text-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  align-self: center;
   margin-top: var(--space-2);
   padding: var(--space-2) var(--space-4);
-  border: none;
-  border-radius: var(--radius-full);
-  background: var(--color-surface-raised);
-  box-shadow: var(--shadow-sm);
-  color: var(--color-text);
-  font-family: var(--font-ui);
-  font-size: var(--ui-font-size-sm);
-  line-height: 1;
-  cursor: pointer;
-  user-select: none;
-  transition: box-shadow var(--duration-base) var(--ease-out);
-}
-.u-text-toggle:hover {
-  box-shadow: var(--shadow-md);
-}
-.u-text-toggle:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 1px;
 }
 .u-text-wrap.is-clamped .u-text-toggle {
   position: absolute;
@@ -1930,27 +2079,9 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   transform: rotate(180deg);
 }
 
-.u-edit {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 3px;
-  background: none;
-  border: none;
-  border-radius: var(--radius-xs);
-  color: var(--color-text-muted);
-  font: inherit;
-  font-size: var(--text-base);
-  line-height: 1;
-  cursor: pointer;
-  transition: opacity 0.12s, color 0.12s, background-color 0.12s;
-}
-.u-edit svg {
-  display: block;
-  flex: none;
-}
-.u-edit:hover { opacity: 1; color: var(--color-accent); background: var(--hover); }
-.u-copy {
+.u-meta .u-edit:hover:not(:disabled),
+.u-meta .u-copy:hover:not(:disabled) { color: var(--color-accent); }
+.a-cpbtn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1967,11 +2098,8 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   min-height: 20px;
   box-sizing: border-box;
 }
-.u-copy svg { display: block; flex: none; }
-.u-copy:hover { opacity: 1; color: var(--color-accent); background: var(--hover); }
+.a-cpbtn:hover { opacity: 1; color: var(--color-accent); background: var(--color-hover); }
 .u-edit-wrap { display: flex; justify-content: flex-end; }
-.chat > .u-edit-wrap { margin-top: 4px; }
-.chat > .u-edit-wrap + .a-msg { margin-top: 8px; }
 
 .compact-divider {
   display: flex;
@@ -1979,21 +2107,16 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   gap: 10px;
   align-self: stretch;
   width: 100%;
-  margin: var(--chat-section-gap) 0 0;
-}
-.compact-divider-windowed {
-  margin-top: 0;
+  margin: 0;
+  user-select: none;
 }
 .compact-divider-interrupted {
   margin-top: var(--chat-turn-gap);
 }
-.chat > .compact-divider:first-child {
-  margin-top: 0;
-}
 .cd-line {
   flex: 1;
   height: 1px;
-  background: var(--line);
+  background: var(--color-line);
 }
 .cd-label {
   flex: none;
@@ -2002,20 +2125,113 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   gap: 8px;
   max-width: 80%;
   font-size: var(--text-base);
-  color: var(--muted);
+  color: var(--color-text-faint);
   white-space: nowrap;
 }
-.cd-btn {
-  background: none;
-  border: none;
-  padding: 0;
-  cursor: pointer;
-  font: inherit;
-  font-size: var(--text-base);
-  color: var(--muted);
+.cd-card {
+  box-sizing: border-box;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 4px 8px 4px 5px;
+  border: var(--p-hairline) solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  font: var(--text-xs)/1.25 var(--font-ui);
+  color: var(--color-text-muted);
+  text-align: left;
+  white-space: nowrap;
 }
-.cd-view { color: var(--color-accent); }
-.cd-btn:hover .cd-view { text-decoration: underline; }
+.cd-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--color-context-compaction) 13%, transparent);
+  color: var(--color-context-compaction);
+}
+.cd-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 7px;
+  row-gap: 3px;
+  min-width: 0;
+}
+.cd-metrics {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 7px;
+  row-gap: 3px;
+  min-width: 0;
+}
+.cd-title {
+  min-width: 0;
+  color: var(--color-text);
+  font-weight: var(--weight-medium);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.cd-tokens {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.cd-saved {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--color-success-soft);
+  color: var(--color-success);
+  font-size: 11px;
+  font-weight: var(--weight-medium);
+  font-variant-numeric: tabular-nums;
+}
+.cd-failed .cd-chip {
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+.cd-failed .cd-title {
+  flex: none;
+  color: var(--color-danger);
+  white-space: nowrap;
+}
+.cd-reason {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cd-chevron {
+  flex: none;
+  display: inline-flex;
+  color: var(--color-text-faint);
+}
+.cd-btn {
+  cursor: pointer;
+}
+.cd-card.cd-btn:hover {
+  background: var(--color-hover);
+  border-color: var(--color-line-strong);
+}
+.cd-card.cd-open {
+  border-color: var(--color-line-strong);
+}
+.cd-card.cd-open .cd-chevron {
+  color: var(--color-text);
+}
+.cd-card.cd-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
 
 .chat > .turn-failed {
   margin-top: var(--chat-turn-gap);
@@ -2033,6 +2249,9 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   background: var(--color-danger-soft);
   box-shadow: var(--shadow-xs);
   animation: kimi-card-in var(--duration-slow) var(--ease-out);
+}
+.turn-failed :deep(.ui-button) {
+  user-select: none;
 }
 .tf-chip {
   display: inline-flex;
@@ -2088,11 +2307,17 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   height: auto;
   margin-top: 6px;
   overflow: visible;
+  user-select: none;
 }
 .a-msg-meta {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+.a-reply-actions { display: contents; }
+.a-msg-meta:has(> .a-reply-actions > *) { gap: 2px; }
+.a-msg-meta:has(> .a-reply-actions > *) .a-time {
+  margin-inline: 6px;
 }
 .chat > .sr-tailrow {
   margin-top: 6px;
@@ -2116,28 +2341,6 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   line-height: 20px;
 }
 
-.a-cpbtn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 3px;
-  background: none;
-  border: none;
-  border-radius: var(--radius-xs);
-  color: var(--color-text-muted);
-  font: inherit;
-  font-size: var(--text-base);
-  line-height: 1;
-  cursor: pointer;
-  transition: opacity 0.12s, color 0.12s, background-color 0.12s;
-  min-height: 20px;
-  box-sizing: border-box;
-}
-.a-cpbtn:hover {
-  opacity: 1;
-  color: var(--color-accent);
-  background: var(--hover);
-}
 .a-cpbtn svg {
   display: block;
   flex: none;
@@ -2148,13 +2351,13 @@ function streamingTailIndex(turn: ChatTurn): number | null {
     margin-top: 6px;
   }
   .a-cpbtn {
-    font-size: var(--ui-font-size-sm);
+    font-size: var(--text-sm);
     padding: 8px 10px;
     margin: -4px -6px;
   }
 }
 .a-msg .msg {
-  font-size: var(--ui-font-size);
+  font-size: var(--text-base);
   line-height: var(--leading-prose);
   color: var(--color-text);
   font-weight: 500;
@@ -2162,75 +2365,75 @@ function streamingTailIndex(turn: ChatTurn): number | null {
 .a-msg .msg :deep(p) { margin: 0; }
 .a-msg .msg :deep(p + p) { margin-top: 8px; }
 .a-msg > :deep(.think),
-.a-msg > :deep(.history-window > .history-row > .think),
+.a-msg > :deep(.block-list > .history-row > .think),
 .a-msg > :deep(.tool-group),
-.a-msg > :deep(.history-window > .history-row > .tool-group),
+.a-msg > :deep(.block-list > .history-row > .tool-group),
 .a-msg > :deep(.activity-run),
-.a-msg > :deep(.history-window > .history-row > .activity-run),
+.a-msg > :deep(.block-list > .history-row > .activity-run),
 .a-msg > :deep(.agent-group),
-.a-msg > :deep(.history-window > .history-row > .agent-group),
+.a-msg > :deep(.block-list > .history-row > .agent-group),
 .a-msg > :deep(.tool-line),
-.a-msg > :deep(.history-window > .history-row > .tool-line),
+.a-msg > :deep(.block-list > .history-row > .tool-line),
 .a-msg > :deep(.media-tool),
-.a-msg > :deep(.history-window > .history-row > .media-tool),
+.a-msg > :deep(.block-list > .history-row > .media-tool),
 .a-msg > :deep(.ask-receipt),
-.a-msg > :deep(.history-window > .history-row > .ask-receipt) {
+.a-msg > :deep(.block-list > .history-row > .ask-receipt) {
   margin-top: var(--chat-block-gap);
 }
 .a-msg > :deep(.think),
-.a-msg > :deep(.history-window > .history-row > .think),
+.a-msg > :deep(.block-list > .history-row > .think),
 .a-msg > :deep(.turn-fold),
-.a-msg > :deep(.history-window > .history-row > .turn-fold),
+.a-msg > :deep(.block-list > .history-row > .turn-fold),
 .a-msg > :deep(.activity-run),
-.a-msg > :deep(.history-window > .history-row > .activity-run) {
+.a-msg > :deep(.block-list > .history-row > .activity-run) {
   margin-top: var(--chat-strip-gap);
 }
 .a-msg > :deep(.tool-line),
-.a-msg > :deep(.history-window > .history-row > .tool-line),
+.a-msg > :deep(.block-list > .history-row > .tool-line),
 .a-msg > :deep(.ntf-list),
-.a-msg > :deep(.history-window > .history-row > .ntf-list) {
+.a-msg > :deep(.block-list > .history-row > .ntf-list) {
   margin-top: var(--chat-group-gap);
 }
 .a-msg > .msg + :deep(.tool-line),
-.a-msg > :deep(.history-window > .history-row:has(> .msg) + .history-row > .tool-line),
+.a-msg > :deep(.block-list > .history-row:has(> .msg) + .history-row > .tool-line),
 .a-msg > .msg + :deep(.ntf-list),
-.a-msg > :deep(.history-window > .history-row:has(> .msg) + .history-row > .ntf-list) {
+.a-msg > :deep(.block-list > .history-row:has(> .msg) + .history-row > .ntf-list) {
   margin-top: var(--chat-strip-gap);
 }
 .a-msg > :deep(.tool-line + .tool-line),
-.a-msg > :deep(.history-window > .history-row:has(> .tool-line) + .history-row > .tool-line),
+.a-msg > :deep(.block-list > .history-row:has(> .tool-line) + .history-row > .tool-line),
 .a-msg > :deep(.ntf-list + .tool-line),
-.a-msg > :deep(.history-window > .history-row:has(> .ntf-list) + .history-row > .tool-line),
+.a-msg > :deep(.block-list > .history-row:has(> .ntf-list) + .history-row > .tool-line),
 .a-msg > :deep(.tool-line + .ntf-list),
-.a-msg > :deep(.history-window > .history-row:has(> .tool-line) + .history-row > .ntf-list) {
+.a-msg > :deep(.block-list > .history-row:has(> .tool-line) + .history-row > .ntf-list) {
   margin-top: var(--chat-strip-tight);
 }
 .a-msg > :deep(.tool-line.open + .tool-line),
-.a-msg > :deep(.history-window > .history-row:has(> .tool-line.open) + .history-row > .tool-line),
+.a-msg > :deep(.block-list > .history-row:has(> .tool-line.open) + .history-row > .tool-line),
 .a-msg > :deep(.ntf-list:has(.tool-line.open) + .tool-line),
-.a-msg > :deep(.history-window > .history-row:has(> .ntf-list .tool-line.open) + .history-row > .tool-line),
+.a-msg > :deep(.block-list > .history-row:has(> .ntf-list .tool-line.open) + .history-row > .tool-line),
 .a-msg > :deep(.tool-line.open + .ntf-list),
-.a-msg > :deep(.history-window > .history-row:has(> .tool-line.open) + .history-row > .ntf-list) {
+.a-msg > :deep(.block-list > .history-row:has(> .tool-line.open) + .history-row > .ntf-list) {
   margin-top: var(--chat-group-gap);
 }
 .a-msg > :deep(.tool-line + .think),
 .a-msg > :deep(.tool-line + .activity-run),
 .a-msg > :deep(.ntf-list + .think),
 .a-msg > :deep(.ntf-list + .activity-run),
-.a-msg > :deep(.history-window > .history-row:has(> .tool-line) + .history-row > .think),
-.a-msg > :deep(.history-window > .history-row:has(> .tool-line) + .history-row > .activity-run),
-.a-msg > :deep(.history-window > .history-row:has(> .ntf-list) + .history-row > .think),
-.a-msg > :deep(.history-window > .history-row:has(> .ntf-list) + .history-row > .activity-run) {
+.a-msg > :deep(.block-list > .history-row:has(> .tool-line) + .history-row > .think),
+.a-msg > :deep(.block-list > .history-row:has(> .tool-line) + .history-row > .activity-run),
+.a-msg > :deep(.block-list > .history-row:has(> .ntf-list) + .history-row > .think),
+.a-msg > :deep(.block-list > .history-row:has(> .ntf-list) + .history-row > .activity-run) {
   margin-top: var(--chat-strip-tight);
 }
 .a-msg > :deep(.tool-line.open + .think),
 .a-msg > :deep(.tool-line.open + .activity-run),
 .a-msg > :deep(.ntf-list:has(.tool-line.open) + .think),
 .a-msg > :deep(.ntf-list:has(.tool-line.open) + .activity-run),
-.a-msg > :deep(.history-window > .history-row:has(> .tool-line.open) + .history-row > .think),
-.a-msg > :deep(.history-window > .history-row:has(> .tool-line.open) + .history-row > .activity-run),
-.a-msg > :deep(.history-window > .history-row:has(> .ntf-list .tool-line.open) + .history-row > .think),
-.a-msg > :deep(.history-window > .history-row:has(> .ntf-list .tool-line.open) + .history-row > .activity-run) {
+.a-msg > :deep(.block-list > .history-row:has(> .tool-line.open) + .history-row > .think),
+.a-msg > :deep(.block-list > .history-row:has(> .tool-line.open) + .history-row > .activity-run),
+.a-msg > :deep(.block-list > .history-row:has(> .ntf-list .tool-line.open) + .history-row > .think),
+.a-msg > :deep(.block-list > .history-row:has(> .ntf-list .tool-line.open) + .history-row > .activity-run) {
   margin-top: var(--chat-group-gap);
 }
 
@@ -2243,25 +2446,25 @@ function streamingTailIndex(turn: ChatTurn): number | null {
 .a-msg > :deep(.ntf-list:first-child),
 .a-msg > :deep(.media-tool:first-child),
 .a-msg > :deep(.ask-receipt:first-child),
-.a-msg > :deep(.history-window:first-child > .history-row:first-child > .msg),
-.a-msg > :deep(.history-window:first-child > .history-row:first-child > .think),
-.a-msg > :deep(.history-window:first-child > .history-row:first-child > .tool-group),
-.a-msg > :deep(.history-window:first-child > .history-row:first-child > .activity-run),
-.a-msg > :deep(.history-window:first-child > .history-row:first-child > .agent-group),
-.a-msg > :deep(.history-window:first-child > .history-row:first-child > .tool-line),
-.a-msg > :deep(.history-window:first-child > .history-row:first-child > .ntf-list),
-.a-msg > :deep(.history-window:first-child > .history-row:first-child > .media-tool),
-.a-msg > :deep(.history-window:first-child > .history-row:first-child > .ask-receipt) {
+.a-msg > :deep(.block-list:first-child > .history-row:first-child > .msg),
+.a-msg > :deep(.block-list:first-child > .history-row:first-child > .think),
+.a-msg > :deep(.block-list:first-child > .history-row:first-child > .tool-group),
+.a-msg > :deep(.block-list:first-child > .history-row:first-child > .activity-run),
+.a-msg > :deep(.block-list:first-child > .history-row:first-child > .agent-group),
+.a-msg > :deep(.block-list:first-child > .history-row:first-child > .tool-line),
+.a-msg > :deep(.block-list:first-child > .history-row:first-child > .ntf-list),
+.a-msg > :deep(.block-list:first-child > .history-row:first-child > .media-tool),
+.a-msg > :deep(.block-list:first-child > .history-row:first-child > .ask-receipt) {
   margin-top: 0;
 }
 .a-msg > :deep(.ntf-list),
-.a-msg > :deep(.history-window > .history-row > .ntf-list) {
+.a-msg > :deep(.block-list > .history-row > .ntf-list) {
   margin-bottom: 0;
 }
-.a-msg > :deep(.history-window > .history-row > .agent-card) {
+.a-msg > :deep(.block-list > .history-row > .agent-card) {
   margin: 0;
 }
-.a-msg > :deep(.history-window:last-child > .history-row:last-child > .agent-card) {
+.a-msg > :deep(.block-list:last-child > .history-row:last-child > .agent-card) {
   margin-bottom: var(--space-1);
 }
 .a-msg :deep(:not(pre) > code:not(.md code)) {
@@ -2315,6 +2518,7 @@ function streamingTailIndex(turn: ChatTurn): number | null {
 .sending-placeholder {
   align-self: flex-start;
   padding: var(--space-4) 0 10px;
+  user-select: none;
 }
 
 .skill-act {
@@ -2323,20 +2527,20 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   gap: 2px;
 }
 .skill-act-head {
-  font-size: var(--ui-font-size-sm);
+  font-size: var(--text-sm);
   font-weight: 500;
-  color: var(--color-accent-hover);
+  color: var(--p-pill-fg);
   display: flex;
   align-items: center;
   gap: 6px;
 }
 .skill-act-arrow {
-  color: var(--color-accent);
+  color: var(--p-pill-icon);
   font-size: var(--text-base);
 }
 .skill-act-args {
   font-size: var(--text-base);
-  color: var(--muted);
+  color: var(--color-text-faint);
   padding-left: 17px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -2376,25 +2580,20 @@ function streamingTailIndex(turn: ChatTurn): number | null {
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .cd-btn {
-    flex-direction: column;
-    gap: 4px;
-  }
   .u-edit-confirm {
     flex-wrap: wrap;
     justify-content: flex-end;
     max-width: calc(100vw - 28px);
   }
   .ts {
-    font-size: var(--ui-font-size-sm);
+    font-size: var(--text-sm);
   }
   .chat-empty-text,
   .chat-loading-text {
-    font-size: var(--ui-font-size-lg);
+    font-size: var(--ui-b1);
   }
-  .cd-label,
-  .cd-btn {
-    font-size: var(--ui-font-size);
+  .cd-label {
+    font-size: var(--text-base);
   }
 }
 
@@ -2409,27 +2608,12 @@ function streamingTailIndex(turn: ChatTurn): number | null {
 .top-sentinel-loading {
   opacity: 0.8;
 }
-.top-sentinel-btn {
-  appearance: none;
-  border: var(--p-hairline) solid var(--border);
-  background: transparent;
-  color: var(--muted);
-  font-size: var(--ui-font-size-sm);
-  padding: 4px 12px;
-  border-radius: 999px;
-  cursor: pointer;
-  transition: color 0.15s ease, border-color 0.15s ease;
-}
-.top-sentinel-btn:hover {
-  color: var(--fg);
-  border-color: var(--fg);
-}
 .top-sentinel-text {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  color: var(--muted);
-  font-size: var(--ui-font-size-sm);
+  color: var(--color-text-faint);
+  font-size: var(--text-sm);
 }
 
 .chat { background: transparent; }
@@ -2467,7 +2651,8 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   gap: 8px;
   padding: 0 6px;
   color: var(--color-text-faint);
-  font-size: var(--ui-font-size-xs);
+  font-size: var(--text-xs);
+  user-select: none;
 }
 .q-title {
   display: inline-flex;
@@ -2499,6 +2684,7 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   color: var(--color-text-on-accent);
   box-shadow: var(--shadow-xs);
   cursor: pointer;
+  user-select: none;
   transition: background var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
 }
 .q-send:hover {
@@ -2525,7 +2711,7 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   transition: background var(--duration-fast) var(--ease-out);
 }
 .q-bub:hover {
-  background: var(--hover);
+  background: var(--color-hover);
 }
 .q-content {
   display: flex;
@@ -2546,6 +2732,7 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   color: var(--color-text-faint);
   cursor: grab;
   opacity: 0.7;
+  user-select: none;
 }
 .q-grip:hover {
   opacity: 1;
@@ -2603,59 +2790,36 @@ function streamingTailIndex(turn: ChatTurn): number | null {
   border-radius: var(--radius-sm);
   border: var(--p-hairline) solid var(--color-line);
   color: var(--color-text-muted);
-  font-size: calc(var(--ui-font-size) - 3px);
+  font-size: calc(var(--text-base) - 3px);
   max-width: 160px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.q-rm {
-  flex: none;
+.q-bub .q-rm,
+.q-bub .q-edit {
   width: 22px;
   height: 22px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: none;
-  border: none;
-  border-radius: var(--radius-sm);
   color: var(--color-text-faint);
-  cursor: pointer;
+}
+.q-bub .q-rm {
   opacity: 0;
   transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
 }
 .q-bub:hover .q-rm,
 .q-bub:focus-within .q-rm,
-.q-rm:focus-visible {
+.q-bub .q-rm:focus-visible {
   opacity: 1;
 }
-.q-rm:hover {
-  background: var(--color-danger-soft);
-  color: var(--color-danger);
+.q-bub .q-edit {
+  display: none;
 }
 
-.q-edit {
-  display: none;
-  flex: none;
-  width: 22px;
-  height: 22px;
-  align-items: center;
-  justify-content: center;
-  background: none;
-  border: none;
-  border-radius: var(--radius-sm);
-  color: var(--color-text-faint);
-  cursor: pointer;
-}
-.q-edit:hover {
-  background: var(--color-hover);
-  color: var(--color-text);
-}
 @media (hover: none) {
   .q-grip { display: none; }
-  .q-edit { display: inline-flex; }
-  .q-rm,
-  .q-edit {
+  .q-bub .q-edit { display: inline-flex; }
+  .q-bub .q-rm,
+  .q-bub .q-edit {
     opacity: 1;
     position: relative;
   }
@@ -2688,3 +2852,5 @@ function streamingTailIndex(turn: ChatTurn): number | null {
 }
 
 </style>
+
+<style scoped src="./clamp-toggle.css"></style>
