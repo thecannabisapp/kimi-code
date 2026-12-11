@@ -29,6 +29,7 @@ import {
   ScrollSpeedSelectorComponent,
   SettingsSelectorComponent,
   ThinkingDisplaySelectorComponent,
+  TodoPanelSelectorComponent,
   ToolCallDensitySelectorComponent,
   type SettingsSelection,
 } from '../components/dialogs/settings-selector';
@@ -112,6 +113,7 @@ export function currentTuiConfig(host: Pick<SlashCommandHost, 'state'>): TuiConf
     renderLatex: host.state.appState.renderLatex ?? DEFAULT_TUI_CONFIG.renderLatex ?? true,
     cacheExpiryHint: host.state.appState.cacheExpiryHint ?? DEFAULT_TUI_CONFIG.cacheExpiryHint,
     autoSessionTitle: host.state.appState.autoSessionTitle ?? DEFAULT_TUI_CONFIG.autoSessionTitle,
+    showTodoPanel: host.state.appState.showTodoPanel ?? DEFAULT_TUI_CONFIG.showTodoPanel,
     followUpBehavior: host.state.appState.followUpBehavior,
     notifications: host.state.appState.notifications,
     upgrade: host.state.appState.upgrade,
@@ -1367,6 +1369,42 @@ export async function applyTuiModeChoice(host: TuiModeHost, tuiMode: TuiMode): P
   }
 }
 
+function showTodoPanelPicker(host: SlashCommandHost): void {
+  host.mountEditorReplacement(
+    new TodoPanelSelectorComponent({
+      currentValue: host.state.appState.showTodoPanel !== false,
+      onSelect: (enabled) => {
+        host.restoreEditor();
+        void applyTodoPanelChoice(host, enabled);
+      },
+      onCancel: () => {
+        host.restoreEditor();
+      },
+    }),
+  );
+}
+
+export async function applyTodoPanelChoice(
+  host: Pick<SlashCommandHost, 'state' | 'setAppState' | 'showStatus' | 'streamingUI'>,
+  enabled: boolean,
+): Promise<void> {
+  if (enabled === (host.state.appState.showTodoPanel !== false)) {
+    host.showStatus(`Todo panel already ${enabled ? 'enabled' : 'disabled'}.`);
+    return;
+  }
+
+  try {
+    await saveTuiConfig({ ...currentTuiConfig(host), showTodoPanel: enabled });
+  } catch (error) {
+    host.showStatus(`Failed to save todo panel setting: ${formatErrorMessage(error)}`, 'error');
+    return;
+  }
+
+  host.setAppState({ showTodoPanel: enabled });
+  host.streamingUI.setTodoList(host.state.todoPanel.getTodos());
+  host.showStatus(`Todo panel ${enabled ? 'enabled' : 'disabled'}.`);
+}
+
 function showFollowUpBehaviorPicker(host: SlashCommandHost): void {
   host.mountEditorReplacement(
     new FollowUpBehaviorSelectorComponent({
@@ -1442,6 +1480,7 @@ function handleSettingsSelection(host: SlashCommandHost, value: SettingsSelectio
     case 'mermaid': showMermaidPreferencePicker(host); return;
     case 'editor': showEditorPicker(host); return;
     case 'followUpBehavior': showFollowUpBehaviorPicker(host); return;
+    case 'todoPanel': showTodoPanelPicker(host); return;
     case 'survey': showSurveyPreferencePicker(host); return;
     case 'experiments': void showExperimentsPanel(host); return;
     case 'upgrade': showUpdatePreferencePicker(host); return;

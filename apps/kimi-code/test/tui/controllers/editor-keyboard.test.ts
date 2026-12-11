@@ -35,7 +35,12 @@ interface Harness {
 }
 
 function createHarness(
-  options: { streamingPhase?: string; isCompacting?: boolean; ui?: TUI } = {},
+  options: {
+    streamingPhase?: string;
+    isCompacting?: boolean;
+    ui?: TUI;
+    showTodoPanel?: boolean;
+  } = {},
 ): Harness {
   const editor: Record<string, ((...args: never[]) => unknown) | undefined> = {
     setHistoryFilter: vi.fn() as unknown as (...args: never[]) => unknown,
@@ -72,7 +77,9 @@ function createHarness(
         streamingPhase: options.streamingPhase ?? 'idle',
         isCompacting: options.isCompacting ?? false,
         editorCommand: null,
+        showTodoPanel: options.showTodoPanel,
       },
+      todoPanel: { hasOverflow: vi.fn(() => true) },
       footer: { setTransientHint: footerHint },
       ui: options.ui ?? {
         mode: 'regular' as const,
@@ -90,6 +97,7 @@ function createHarness(
     updateGoalLengthWarning: vi.fn(),
     handleUserInput: vi.fn(),
     track: vi.fn(),
+    toggleTodoPanelExpansion: vi.fn(),
     openExternalEditor: vi.fn(),
     showError: vi.fn(),
     requestExit,
@@ -301,6 +309,22 @@ describe('EditorKeyboardController exit shortcuts', () => {
     pressCtrlD(editor);
 
     expect(requestExit).toHaveBeenCalledOnce();
+  });
+});
+
+describe('EditorKeyboardController todo expansion', () => {
+  it.each([
+    { showTodoPanel: undefined, expands: true },
+    { showTodoPanel: true, expands: true },
+    { showTodoPanel: false, expands: false },
+  ])('handles Ctrl+T only when the panel is visible (%j)', ({ showTodoPanel, expands }) => {
+    const { host, editor } = createHarness({ showTodoPanel });
+    const toggle = vi.fn();
+    host.toggleTodoPanelExpansion = toggle;
+    const handler = editor['onToggleTodoExpand'] as unknown as () => boolean;
+
+    expect(handler()).toBe(expands);
+    expect(toggle).toHaveBeenCalledTimes(expands ? 1 : 0);
   });
 });
 

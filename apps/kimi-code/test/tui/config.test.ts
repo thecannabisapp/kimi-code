@@ -80,6 +80,7 @@ auto_install = false
       disablePasteBurst: false,
       cacheExpiryHint: true,
       autoSessionTitle: true,
+      showTodoPanel: true,
       editorCommand: 'code --wait',
       notifications: { enabled: false, condition: 'always' },
       upgrade: { autoInstall: false },
@@ -135,6 +136,16 @@ auto_session_title = false
 `);
 
     expect(config.autoSessionTitle).toBe(false);
+  });
+
+  it('defaults show_todo_panel to true and round-trips false through tui.toml', () => {
+    expect(parseTuiConfig('').showTodoPanel).toBe(true);
+    expect(renderTuiConfig(DEFAULT_TUI_CONFIG)).toContain('show_todo_panel = true');
+
+    const config = parseTuiConfig('show_todo_panel = false\n');
+
+    expect(config.showTodoPanel).toBe(false);
+    expect(parseTuiConfig(renderTuiConfig(config)).showTodoPanel).toBe(false);
   });
 
   it('defaults copy_on_select to true and round-trips false through tui.toml', () => {
@@ -251,6 +262,7 @@ command = "   "
       disablePasteBurst: false,
       cacheExpiryHint: true,
       autoSessionTitle: true,
+      showTodoPanel: true,
       editorCommand: null,
       notifications: { enabled: true, condition: 'unfocused' },
       upgrade: { autoInstall: true },
@@ -303,6 +315,7 @@ command = "   "
       disablePasteBurst: false,
       cacheExpiryHint: true,
       autoSessionTitle: true,
+      showTodoPanel: true,
       editorCommand: 'vim',
       notifications: { enabled: false, condition: 'always' },
       upgrade: { autoInstall: false },

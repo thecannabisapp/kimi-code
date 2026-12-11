@@ -79,6 +79,7 @@ export async function applyReloadedTuiConfig(
     renderLatex: config.renderLatex,
     cacheExpiryHint: config.cacheExpiryHint,
     autoSessionTitle: config.autoSessionTitle,
+    showTodoPanel: config.showTodoPanel,
     followUpBehavior: config.followUpBehavior,
     notifications: config.notifications,
     upgrade: config.upgrade,
@@ -87,6 +88,7 @@ export async function applyReloadedTuiConfig(
     transcript: config.transcript,
   });
   host.state.editor.setDisablePasteBurst(config.disablePasteBurst);
+  host.streamingUI.setTodoList(host.state.todoPanel.getTodos());
   const applyNonSwitchedUpdates = (): void => {
     applyTranscriptPresentation(host);
     if (host.state.ui instanceof TuiAltScreen) {

@@ -201,6 +201,18 @@ auto_install = false
     expect(host.state.appState.followUpBehavior).toBe('steer');
   });
 
+  it('applies show_todo_panel from tui.toml to the current list', async () => {
+    await writeTuiConfig('show_todo_panel = false\n');
+    const host = makeHost();
+    const todos = [{ title: 'Current work', status: 'in_progress' as const }];
+    host.state.todoPanel.getTodos = vi.fn(() => todos);
+
+    await handleReloadTuiCommand(host);
+
+    expect(host.state.appState.showTodoPanel).toBe(false);
+    expect(host.streamingUI.setTodoList).toHaveBeenCalledWith(todos);
+  });
+
   it('returns follow_up_behavior to unset when the key is removed from tui.toml', async () => {
     await writeTuiConfig('theme = "dark"\n');
     const host = makeHost();
@@ -435,6 +447,7 @@ function makeHost({
       transcript: { toolCallDensity: 'compact', thinking: 'grouped' },
     },
     transcriptContainer: { setPresentationOptions: vi.fn() },
+    todoPanel: { getTodos: vi.fn(() => []) },
     editor: {
       setDisablePasteBurst: vi.fn(),
     },
@@ -467,6 +480,7 @@ function makeHost({
       state.appState.theme = theme;
     }),
     refreshTerminalThemeTracking: vi.fn(),
+    streamingUI: { setTodoList: vi.fn() },
     refreshSlashCommandAutocomplete: vi.fn(),
     reloadCurrentSessionView: vi.fn(async () => {}),
     switchTuiMode: vi.fn((mode: TuiMode): TuiModeSwitchResult => {

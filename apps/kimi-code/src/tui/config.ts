@@ -238,6 +238,7 @@ export const TuiConfigFileSchema = z.object({
   cache_expiry_hint: z.boolean().optional(),
   disable_feedback_survey: z.boolean().optional(),
   auto_session_title: z.boolean().optional(),
+  show_todo_panel: z.boolean().optional(),
   follow_up_behavior: z.unknown().optional(),
   editor: z
     .object({
@@ -279,6 +280,7 @@ export const TuiConfigSchema = z.object({
   cacheExpiryHint: z.boolean().optional(),
   disableFeedbackSurvey: z.boolean().optional(),
   autoSessionTitle: z.boolean().optional(),
+  showTodoPanel: z.boolean().optional(),
   followUpBehavior: FollowUpBehaviorSchema.optional(),
   editorCommand: z.string().nullable(),
   notifications: NotificationsConfigSchema,
@@ -309,6 +311,7 @@ export const DEFAULT_TUI_CONFIG: TuiConfig = TuiConfigSchema.parse({
   disablePasteBurst: false,
   cacheExpiryHint: true,
   autoSessionTitle: true,
+  showTodoPanel: true,
   editorCommand: null,
   notifications: DEFAULT_NOTIFICATIONS_CONFIG,
   upgrade: DEFAULT_UPGRADE_PREFERENCES,
@@ -481,6 +484,7 @@ export function normalizeTuiConfig(
     cacheExpiryHint: config.cache_expiry_hint ?? DEFAULT_TUI_CONFIG.cacheExpiryHint,
     disableFeedbackSurvey: config.disable_feedback_survey,
     autoSessionTitle: config.auto_session_title ?? DEFAULT_TUI_CONFIG.autoSessionTitle,
+    showTodoPanel: config.show_todo_panel ?? DEFAULT_TUI_CONFIG.showTodoPanel,
     followUpBehavior,
     editorCommand: command === undefined || command.length === 0 ? null : command,
     notifications: {
@@ -580,6 +584,7 @@ render_latex = ${String(config.renderLatex !== false)} # false keeps LaTeX math 
 disable_paste_burst = ${String(config.disablePasteBurst)} # true disables non-bracketed paste-burst fallback
 cache_expiry_hint = ${String(config.cacheExpiryHint !== false)} # false disables the "cache expired" dialog on resume / idle submit
 ${config.disableFeedbackSurvey === undefined ? '' : `disable_feedback_survey = ${String(config.disableFeedbackSurvey)}\n`}auto_session_title = ${String(config.autoSessionTitle !== false)} # false stops the TUI from auto-generating a session title after the first turn
+show_todo_panel = ${String(config.showTodoPanel !== false)} # false hides the todo panel above the composer
 ${config.followUpBehavior === undefined ? `# ${followUpLine}` : followUpLine}
 
 [editor]

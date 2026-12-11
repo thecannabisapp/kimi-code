@@ -64,6 +64,11 @@ const SETTINGS_OPTIONS = [
     description: 'Choose whether to queue follow-ups or steer the current turn.',
   },
   {
+    value: 'todoPanel',
+    label: 'Todo panel',
+    description: 'Show or hide the current todo list above the composer.',
+  },
+  {
     value: 'survey',
     label: 'Feedback survey',
     description: 'Turn the occasional session rating prompt on or off.',
@@ -211,6 +216,39 @@ export class CopyOnSelectSelectorComponent extends ChoicePickerComponent {
     super({
       title: 'Copy on select',
       options: COPY_ON_SELECT_OPTIONS,
+      currentValue: opts.currentValue ? 'on' : 'off',
+      onSelect: (value) => {
+        if (value === 'on' || value === 'off') opts.onSelect(value === 'on');
+      },
+      onCancel: opts.onCancel,
+    });
+  }
+}
+
+const TODO_PANEL_OPTIONS: readonly ChoiceOption[] = [
+  {
+    value: 'on',
+    label: 'On',
+    description: 'Show the current todo list above the composer.',
+  },
+  {
+    value: 'off',
+    label: 'Off',
+    description: 'Hide the todo list without clearing it.',
+  },
+];
+
+export interface TodoPanelSelectorOptions {
+  readonly currentValue: boolean;
+  readonly onSelect: (value: boolean) => void;
+  readonly onCancel: () => void;
+}
+
+export class TodoPanelSelectorComponent extends ChoicePickerComponent {
+  constructor(opts: TodoPanelSelectorOptions) {
+    super({
+      title: 'Todo panel',
+      options: TODO_PANEL_OPTIONS,
       currentValue: opts.currentValue ? 'on' : 'off',
       onSelect: (value) => {
         if (value === 'on' || value === 'off') opts.onSelect(value === 'on');

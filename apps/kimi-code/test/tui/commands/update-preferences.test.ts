@@ -48,6 +48,7 @@ describe('update preference commands', () => {
       renderLatex: true,
       cacheExpiryHint: true,
       autoSessionTitle: true,
+      showTodoPanel: true,
       notifications: { enabled: true, condition: 'unfocused' },
       upgrade: { autoInstall: false },
       statusLine: { items: null, command: null },
