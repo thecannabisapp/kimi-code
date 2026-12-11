@@ -313,7 +313,9 @@ export class EditorKeyboardController {
     };
 
     editor.onToggleTodoExpand = (): boolean => {
-      if (!host.state.todoPanel.hasOverflow()) return false;
+      if (host.state.appState.showTodoPanel === false || !host.state.todoPanel.hasOverflow()) {
+        return false;
+      }
       this.clearPendingExit();
       host.track('shortcut_todo_expand');
       host.toggleTodoPanelExpansion();

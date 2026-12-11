@@ -660,7 +660,7 @@ export class StreamingUIController {
     const { state } = this.host;
     state.todoPanel.setTodos(todos);
     state.todoPanelContainer.clear();
-    if (!state.todoPanel.isEmpty()) {
+    if (state.appState.showTodoPanel !== false && !state.todoPanel.isEmpty()) {
       state.todoPanelContainer.addChild(state.todoPanel);
     }
     state.ui.requestRender();

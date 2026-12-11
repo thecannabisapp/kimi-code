@@ -85,6 +85,7 @@ export interface AppState {
   cacheExpiryHint?: boolean;
   disableFeedbackSurvey?: boolean;
   autoSessionTitle?: boolean;
+  showTodoPanel?: boolean;
   followUpBehavior?: FollowUpBehavior;
   notifications: NotificationsConfig;
   upgrade: UpgradePreferences;

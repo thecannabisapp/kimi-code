@@ -386,6 +386,7 @@ function createInitialAppState(input: KimiTUIStartupInput): AppState {
     cacheExpiryHint: input.tuiConfig.cacheExpiryHint,
     disableFeedbackSurvey: input.tuiConfig.disableFeedbackSurvey,
     autoSessionTitle: input.tuiConfig.autoSessionTitle,
+    showTodoPanel: input.tuiConfig.showTodoPanel,
     followUpBehavior: input.tuiConfig.followUpBehavior,
     notifications: input.tuiConfig.notifications,
     upgrade: input.tuiConfig.upgrade,
