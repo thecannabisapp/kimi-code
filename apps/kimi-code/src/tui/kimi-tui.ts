@@ -4076,6 +4076,7 @@ export class KimiTUI {
     this.tasksBrowserController.close();
     this.btwPanelController.clear();
     this.state.footer.setBackgroundCounts({ bashTasks: 0, agentTasks: 0 });
+    this.streamingUI.setTodoList([]);
     this.sessionEventHandler.notifications.clear();
     this.streamingUI.setTurnId(undefined);
     this.setAppState({ mcpServersSummary: null });
@@ -4565,6 +4566,8 @@ export class KimiTUI {
     this.streamingUI.backgroundNotificationTurnIds.clear();
     this.btwPanelController.clear();
     this.clearTerminalInlineImages();
+    this.state.todoPanel.clear();
+    this.state.todoPanelContainer.clear();
     this.sessionEventHandler.notifications.clear();
     this.renderWelcome();
     this.state.ui.requestRender();
@@ -5077,6 +5080,11 @@ export class KimiTUI {
 
   toggleToolOutputExpansion(): void {
     this.state.transcriptContainer.toggleToolOutputExpansion();
+  }
+
+  toggleTodoPanelExpansion(): void {
+    this.state.todoPanel.toggleExpanded();
+    this.state.ui.requestRender();
   }
 
   openTasksBrowser(): void {

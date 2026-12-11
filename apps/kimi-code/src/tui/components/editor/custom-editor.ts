@@ -112,6 +112,7 @@ export class CustomEditor extends Editor {
   public onOpenExternalEditor?: () => void;
   public onCtrlS?: () => void;
   public onCtrlB?: () => boolean;
+  public onToggleTodoExpand?: () => boolean;
   public onPageNotify?: () => boolean;
   public onUndo?: () => void;
   public onTextPaste?: () => void;
@@ -440,6 +441,10 @@ export class CustomEditor extends Editor {
 
     if (matchesKey(normalized, Key.ctrl('b'))) {
       if (this.onCtrlB?.() === true) return;
+    }
+
+    if (matchesKey(normalized, Key.ctrl('t'))) {
+      if (this.onToggleTodoExpand?.() === true) return;
     }
 
     if (matchesKey(normalized, Key.ctrl('n'))) {

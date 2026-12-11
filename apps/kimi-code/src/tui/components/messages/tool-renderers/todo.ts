@@ -2,21 +2,18 @@ import { truncateToWidth, type Component } from '@moonshot-ai/pi-tui';
 
 import { OUTCOME_ROW_INDENT, TRUNCATION_ELLIPSIS } from '#/tui/constant/rendering';
 import { currentTheme } from '#/tui/theme';
+import {
+  formatHiddenCounts,
+  selectVisibleTodos as selectVisibleTodoRows,
+  type TodoItem,
+  type TodoStatus,
+  type VisibleTodos,
+} from '#/tui/utils/todo-display';
 
-export type TodoStatus = 'pending' | 'in_progress' | 'done';
-
-export interface TodoItem {
-  readonly title: string;
-  readonly status: TodoStatus;
-}
+export type { TodoStatus, TodoItem, VisibleTodos };
+export { formatHiddenCounts };
 
 const COLLAPSED_ROWS = 2;
-
-export interface VisibleTodos {
-  readonly rows: readonly TodoItem[];
-  readonly hidden: number;
-  readonly hiddenCounts: Record<TodoStatus, number>;
-}
 
 const LIST_HEADER = 'Current todo list:';
 const RESULT_ROW = /^ {2}\[(pending|in_progress|done)\] (.+)$/;
@@ -44,71 +41,7 @@ export function todoCardHidesItems(todos: readonly TodoItem[]): boolean {
 }
 
 export function selectVisibleTodos(todos: readonly TodoItem[]): VisibleTodos {
-  if (!todoCardHidesItems(todos)) {
-    return {
-      rows: [...todos],
-      hidden: 0,
-      hiddenCounts: { done: 0, in_progress: 0, pending: 0 },
-    };
-  }
-
-  const inProgress: number[] = [];
-  const pending: number[] = [];
-  const done: number[] = [];
-  for (const [i, todo] of todos.entries()) {
-    if (todo.status === 'in_progress') inProgress.push(i);
-    else if (todo.status === 'pending') pending.push(i);
-    else done.push(i);
-  }
-
-  const picked = new Set<number>();
-  for (const i of inProgress.slice(0, COLLAPSED_ROWS)) picked.add(i);
-
-  if (picked.size < COLLAPSED_ROWS) {
-    const doneCandidates = done.toReversed();
-    const remaining = COLLAPSED_ROWS - picked.size;
-    let doneCount: number;
-    let pendingCount: number;
-    if (doneCandidates.length === 0) {
-      doneCount = 0;
-      pendingCount = Math.min(remaining, pending.length);
-    } else if (pending.length === 0) {
-      pendingCount = 0;
-      doneCount = Math.min(remaining, doneCandidates.length);
-    } else {
-      doneCount = 1;
-      pendingCount = Math.min(remaining - 1, pending.length);
-      if (pendingCount < remaining - 1) {
-        doneCount = Math.min(doneCandidates.length, remaining - pendingCount);
-      }
-    }
-
-    for (let i = 0; i < doneCount; i++) picked.add(doneCandidates[i] as number);
-    for (let i = 0; i < pendingCount; i++) picked.add(pending[i] as number);
-  }
-
-  const hiddenCounts: Record<TodoStatus, number> = { done: 0, in_progress: 0, pending: 0 };
-  for (const [i, todo] of todos.entries()) {
-    if (!picked.has(i)) hiddenCounts[todo.status] += 1;
-  }
-
-  return {
-    rows: [...picked].toSorted((a, b) => a - b).map((i) => todos[i] as TodoItem),
-    hidden: todos.length - picked.size,
-    hiddenCounts,
-  };
-}
-
-const STATUS_LABELS: readonly { status: TodoStatus; label: string }[] = [
-  { status: 'done', label: 'done' },
-  { status: 'in_progress', label: 'in progress' },
-  { status: 'pending', label: 'pending' },
-];
-
-export function formatHiddenCounts(counts: Record<TodoStatus, number>): string {
-  return STATUS_LABELS.filter(({ status }) => counts[status] > 0)
-    .map(({ status, label }) => `${String(counts[status])} ${label}`)
-    .join(' · ');
+  return selectVisibleTodoRows(todos, COLLAPSED_ROWS, COLLAPSED_ROWS + 1);
 }
 
 export class TodoCardBody implements Component {

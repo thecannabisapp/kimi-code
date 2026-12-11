@@ -15,6 +15,7 @@ import { FooterComponent } from './components/chrome/footer';
 import { GutterContainer } from './components/chrome/gutter-container';
 import type { MoonLoader, SpinnerStyle } from './components/chrome/moon-loader';
 import { NotifyPanelComponent } from './components/chrome/notify-panel';
+import { TodoPanelComponent } from './components/chrome/todo-panel';
 import { BtwPanelComponent } from './components/panes/btw-panel';
 import { QueuePaneComponent } from './components/panes/queue-pane';
 import type { SessionRow, SessionsScope } from './components/dialogs/session-picker';
@@ -99,6 +100,7 @@ export class TuiLayoutShell {
       const fullscreenView = new TranscriptView(state.transcriptContainer);
       const dockContainer = new VStack();
       dockContainer.addChild(state.activityContainer, { shrink: 1, minSize: 0 });
+      dockContainer.addChild(state.todoPanelContainer, { shrink: 1, minSize: 0 });
       dockContainer.addChild(state.notifyPanelContainer, { shrink: 1, minSize: 0 });
       const unlessBlocked = (): boolean => !isBlockingPromptPending(state);
       dockContainer.addChild(state.queueContainer, { shrink: 1, minSize: 0, visible: unlessBlocked });
@@ -143,6 +145,7 @@ export class TuiLayoutShell {
     state.ui.clear();
     state.ui.addChild(state.transcriptContainer);
     state.ui.addChild(state.activityContainer);
+    state.ui.addChild(state.todoPanelContainer);
     state.ui.addChild(state.notifyPanelContainer);
     state.ui.addChild(state.queueContainer);
     state.ui.addChild(state.btwPanelContainer);
@@ -181,6 +184,8 @@ export interface TUIState {
   transcriptContainer: TranscriptContainer;
   transcriptView?: TranscriptView;
   activityContainer: Container;
+  todoPanelContainer: Container;
+  todoPanel: TodoPanelComponent;
   notifyPanelContainer: Container;
   notifyPanel: NotifyPanelComponent;
   queueContainer: Container;
@@ -244,6 +249,8 @@ export function createTUIState(options: KimiTUIOptions): TUIState {
 
   const transcriptContainer = new TranscriptContainer(CHROME_GUTTER, CHROME_GUTTER, ui);
   const activityContainer = new GutterContainer(CHROME_GUTTER, CHROME_GUTTER);
+  const todoPanelContainer = new DockSlotContainer();
+  const todoPanel = new TodoPanelComponent();
   const queueContainer = new DockSlotContainer();
   const queuePane = new QueuePaneComponent();
   const notifyPanelContainer = new DockSlotContainer();
@@ -262,6 +269,7 @@ export function createTUIState(options: KimiTUIOptions): TUIState {
     initialMode === 'fullscreen',
   );
   const layoutShell = new TuiLayoutShell(footer, [
+    todoPanelContainer,
     notifyPanelContainer,
     queueContainer,
     btwPanelContainer,
@@ -275,6 +283,8 @@ export function createTUIState(options: KimiTUIOptions): TUIState {
     transcriptContainer,
     transcriptView: undefined,
     activityContainer,
+    todoPanelContainer,
+    todoPanel,
     notifyPanelContainer,
     notifyPanel,
     queueContainer,

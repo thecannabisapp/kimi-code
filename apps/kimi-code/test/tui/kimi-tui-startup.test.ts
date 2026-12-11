@@ -562,7 +562,7 @@ describe('KimiTUI startup', () => {
     await expect(driver.init()).resolves.toBe(false);
     mountFooter(driver.state);
 
-    expect(driver.state.dockContainer?.children).toHaveLength(7);
+    expect(driver.state.dockContainer?.children).toHaveLength(8);
     expect(driver.state.activityContainer.render(80).map((line) => line.trim())).toEqual(['']);
   });
 
